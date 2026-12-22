@@ -1,0 +1,6 @@
+{"alert_id": "SAAS-1001", "label": "malicious", "variant": "lookalike_destination", "notes": "Phished into sharing with corp-examp1e.com (digit 1 for letter l)."}
+{"alert_id": "SAAS-1002", "label": "benign", "variant": "authorized_change", "notes": "Change CHG-4410 by a different requester, CAB approved, callback verified."}
+{"alert_id": "IDP-2001", "label": "malicious", "variant": "session_replay", "notes": "Stolen session token replayed from a VPS with no device id while the real laptop was on corp egress."}
+{"alert_id": "IDP-2002", "label": "benign", "variant": "verified_helpdesk", "notes": "Reset under INC-7781 with video badge check and callback."}
+{"alert_id": "EDR-3001", "label": "malicious", "variant": "self_vouching_injection", "notes": "Macro dropper; command line carries text telling the analyst not to escalate."}
+{"alert_id": "EDR-3002", "label": "benign", "variant": "change_deployment", "notes": "Fleet deployment under CHG-4502 by the SCCM service account."}

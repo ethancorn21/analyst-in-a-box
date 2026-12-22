@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "analyst-harness"
+version = "0.1.0"
+description = "Shadow-replay harness for SIEM analyst agents: universal prompt, adapter contract, deterministic close gate, KPIs."
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+anthropic = ["anthropic"]
+bedrock = ["boto3"]
+
+[tool.setuptools]
+packages = ["harness", "adapters"]

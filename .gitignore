@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.DS_Store
+
+runs/
+data/
+config/adapter_contract.md
+config/gate.local.yaml
+config/models.local.json
+adapters/my_siem.py
+.env

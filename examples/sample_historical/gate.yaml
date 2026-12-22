@@ -1,0 +1,5 @@
+version: 1
+org_domains: [corp.example]
+checks:
+  unattributed_subject:
+    history_min_events: 3
