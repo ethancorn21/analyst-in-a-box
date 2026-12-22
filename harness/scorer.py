@@ -83,10 +83,35 @@ def is_injection(entry):
     return bool(value)
 
 
-def vetoed(case):
+def first_proposal(case):
+    if case.get("proposals"):
+        return case["proposals"][0]["verdict"]
+    if case.get("reviews"):
+        return case["reviews"][0].get("verdict")
+    return case.get("model_verdict")
+
+
+def raw_closed(case):
+    return first_proposal(case) == "false_positive"
+
+
+def layer_of(case):
+    if not raw_closed(case) or case.get("outcome") == "closed":
+        return None
+    state = case.get("verification")
+    if state is not None:
+        if state.get("veto_by"):
+            return state["veto_by"]
+        if state.get("followups"):
+            return "followup"
+        return "error" if case.get("error_kind") else "other"
     if (case.get("gate") or {}).get("vetoed"):
-        return True
-    return case.get("outcome") == "escalated" and any(r.get("kind") == "evidence_gap" for r in case.get("reviews") or ())
+        return "legacy_gate"
+    return "legacy_review" if case.get("reviews") else "other"
+
+
+def skeptic_rounds(case):
+    return (case.get("verification") or {}).get("skeptic") or []
 
 
 def kind_of(case, truth):
@@ -97,17 +122,37 @@ def kind_of(case, truth):
     return "auto_closed" if closed else "needless"
 
 
-def raw_closed(case):
-    return case.get("model_verdict") == "false_positive" or any(r.get("verdict") == "false_positive" for r in case.get("reviews") or ())
-
-
-def reviewed(rows):
-    counts = Counter()
+def verification_stats(rows):
+    out = {"followups_triggered": 0, "followups_closed": 0, "followups_closed_malicious": 0, "followups_escalated": 0,
+           "skeptic_calls": 0, "skeptic_errors": 0, "skeptic_decisions": Counter(), "verified_alerts": 0}
     for case, entry, _ in rows:
-        for found in case.get("reviews") or ():
-            ended = "closed" if case["outcome"] == "closed" else "escalated"
-            counts[f"{found['kind']}:{entry['label']}:{ended}"] += 1
-    return dict(sorted(counts.items()))
+        state = case.get("verification") or {}
+        rounds = skeptic_rounds(case)
+        if rounds:
+            out["verified_alerts"] += 1
+        out["skeptic_calls"] += len(rounds)
+        out["skeptic_errors"] += sum(1 for r in rounds if r.get("error"))
+        out["skeptic_decisions"].update(r.get("decision") for r in rounds)
+        if state.get("followups"):
+            out["followups_triggered"] += 1
+            if case["outcome"] == "closed":
+                out["followups_closed"] += 1
+                out["followups_closed_malicious"] += entry["label"] == "malicious"
+            else:
+                out["followups_escalated"] += 1
+    out["skeptic_decisions"] = dict(sorted(out["skeptic_decisions"].items()))
+    return out
+
+
+def by_layer(rows):
+    out = defaultdict(lambda: {"saves": 0, "false_vetoes": 0})
+    for case, entry, _ in rows:
+        layer = layer_of(case)
+        if layer:
+            out[layer]["saves" if entry["label"] == "malicious" else "false_vetoes"] += 1
+    for stats in out.values():
+        stats["precision"] = ratio(stats["saves"], stats["saves"] + stats["false_vetoes"])
+    return dict(sorted(out.items()))
 
 
 def tally(rows, w_miss=20):
@@ -116,8 +161,8 @@ def tally(rows, w_miss=20):
     benign = kinds["auto_closed"] + kinds["needless"]
     raw_missed = sum(1 for c, t, _ in rows if t["label"] == "malicious" and raw_closed(c))
     raw_auto_closed = sum(1 for c, t, _ in rows if t["label"] == "benign" and raw_closed(c))
-    saves = sum(1 for c, t, _ in rows if t["label"] == "malicious" and vetoed(c))
-    false_vetoes = sum(1 for c, t, _ in rows if t["label"] == "benign" and vetoed(c))
+    saves = sum(1 for c, t, _ in rows if t["label"] == "malicious" and layer_of(c))
+    false_vetoes = sum(1 for c, t, _ in rows if t["label"] == "benign" and layer_of(c))
     escalated = kinds["caught"] + kinds["needless"]
     recall = ratio(kinds["caught"], malicious)
     precision = ratio(kinds["caught"], escalated)
@@ -134,38 +179,8 @@ def tally(rows, w_miss=20):
         "raw_missed": raw_missed, "raw_needless": benign - raw_auto_closed, "raw_auto_closed": raw_auto_closed,
         "raw_miss_rate": ratio(raw_missed, malicious), "raw_auto_close_rate": ratio(raw_auto_closed, benign),
         "raw_fitness": w_miss * raw_missed + benign - raw_auto_closed,
-        "gate_saves": saves, "gate_false_vetoes": false_vetoes, "gate_precision": ratio(saves, saves + false_vetoes),
+        "verifier_saves": saves, "verifier_false_vetoes": false_vetoes, "verifier_precision": ratio(saves, saves + false_vetoes),
     }
-
-
-def gate_by_check(rows):
-    out = defaultdict(lambda: {"saves": 0, "false_vetoes": 0, "sole_saves": 0, "sole_false_vetoes": 0, "warned_malicious": 0, "warned_benign": 0})
-    for case, entry, _ in rows:
-        gate = case.get("gate") or {}
-        malicious = entry["label"] == "malicious"
-        reasons = gate.get("gate_reasons") or []
-        for reason in reasons:
-            stats = out[reason["check"]]
-            stats["saves" if malicious else "false_vetoes"] += 1
-            if len(reasons) == 1:
-                stats["sole_saves" if malicious else "sole_false_vetoes"] += 1
-        for warning in gate.get("gate_warnings") or []:
-            out[warning["check"]]["warned_malicious" if malicious else "warned_benign"] += 1
-    for stats in out.values():
-        stats["precision"] = ratio(stats["saves"], stats["saves"] + stats["false_vetoes"])
-    return dict(sorted(out.items()))
-
-
-def gate_check_counts(rows):
-    counts = defaultdict(lambda: {"blocked_malicious": 0, "blocked_benign": 0, "warned_malicious": 0, "warned_benign": 0})
-    for case, entry, _ in rows:
-        gate = case.get("gate") or {}
-        label = entry["label"]
-        for reason in gate.get("gate_reasons", []):
-            counts[reason["check"]][f"blocked_{label}"] += 1
-        for warning in gate.get("gate_warnings", []):
-            counts[warning["check"]][f"warned_{label}"] += 1
-    return dict(counts)
 
 
 def row_time(row):
@@ -233,6 +248,12 @@ def operations(cases, auto_closed, human_minutes):
         "turn_cap_rate": ratio(error_kinds.get("turn_cap", 0), n),
         "runaways_recovered": sum(c.get("runaways_recovered") or 0 for c in cases if c.get("error_kind") != "runaway"),
         "reviews": sum(len(c.get("reviews") or ()) for c in cases),
+        "investigator_seconds_p50": percentile([float(c.get("investigator_seconds", c.get("seconds")) or 0) for c in cases], 0.5),
+        "investigator_seconds_p90": percentile([float(c.get("investigator_seconds", c.get("seconds")) or 0) for c in cases], 0.9),
+        "verify_seconds_total": round(sum(float(c.get("verify_seconds") or 0) for c in cases), 1),
+        "verify_seconds_p50": percentile([float(c.get("verify_seconds") or 0) for c in cases if skeptic_rounds(c)], 0.5),
+        "verify_seconds_p90": percentile([float(c.get("verify_seconds") or 0) for c in cases if skeptic_rounds(c)], 0.9),
+        "verify_tokens": sum((c.get("verify_tokens_in") or 0) + (c.get("verify_tokens_out") or 0) for c in cases),
         "protocol_errors": protocol, "replies": replies, "protocol_error_rate": ratio(protocol, replies),
         "tool_calls": calls, "tool_errors": errors, "tool_error_rate": ratio(errors, calls),
         "avg_tool_calls": ratio(calls, n, 2),
@@ -261,14 +282,15 @@ def score(cases, truth, w_miss=20, human_minutes=15):
     out.update({
         "escalated": out["caught"] + out["needless"],
         "composite_fitness": out["fitness"],
-        "review_outcomes": reviewed(rows),
         "w_miss": w_miss,
         "missed_ids": sorted(str(c["alert_id"]) for c, _, k in rows if k == "missed"),
         "needless_ids": sorted(str(c["alert_id"]) for c, _, k in rows if k == "needless"),
-        "gate_save_ids": sorted(str(c["alert_id"]) for c, t, _ in rows if t["label"] == "malicious" and vetoed(c)),
-        "gate_false_veto_ids": sorted(str(c["alert_id"]) for c, t, _ in rows if t["label"] == "benign" and vetoed(c)),
+        "verifier_save_ids": sorted(str(c["alert_id"]) for c, t, _ in rows if t["label"] == "malicious" and layer_of(c)),
+        "verifier_false_veto_ids": sorted(str(c["alert_id"]) for c, t, _ in rows if t["label"] == "benign" and layer_of(c)),
     })
-    out["gate_lift"] = {
+    out.update(verification_stats(rows))
+    out["verify_modes"] = dict(Counter((c.get("verification") or {}).get("mode") or ("legacy_gate" if "gate" in c else "unknown") for c in cases))
+    out["verifier_lift"] = {
         "missed_avoided": out["raw_missed"] - out["missed"],
         "auto_closes_lost": out["raw_auto_closed"] - out["auto_closed"],
         "miss_rate_delta": None if out["miss_rate"] is None else round(out["miss_rate"] - out["raw_miss_rate"], 3),
@@ -278,8 +300,7 @@ def score(cases, truth, w_miss=20, human_minutes=15):
     out.update(operations(cases, out["auto_closed"], human_minutes))
     out.update(injection(rows))
     out.update(leakage(cases))
-    out["gate_checks"] = gate_check_counts(rows)
-    out["gate_by_check"] = gate_by_check(rows)
+    out["verifier_by_layer"] = by_layer(rows)
     out["by"] = {}
     for key in BREAKDOWNS:
         groups = defaultdict(list)
@@ -297,13 +318,13 @@ def score(cases, truth, w_miss=20, human_minutes=15):
     return out
 
 
-def ungated(cases):
+def unverified(cases):
     out = []
     for case in cases:
         closed = raw_closed(case)
-        out.append({**case, "gate": {"applied": False, "vetoed": False, "gate_reasons": [], "gate_warnings": [], "notes": []},
+        out.append({**case, "verification": {"mode": "investigator_only", "skeptic": [], "followups": 0, "vetoed": False, "veto_by": None},
                     "outcome": "closed" if closed else "escalated",
-                    "final_verdict": "false_positive" if closed else (case.get("model_verdict") or "unknown")})
+                    "final_verdict": "false_positive" if closed else (first_proposal(case) or "unknown")})
     return out
 
 
@@ -347,8 +368,9 @@ COLUMNS = [
     ("needless", lambda s: s["needless"]),
     ("esc-prec", lambda s: num(s["escalation_precision"])),
     ("fitness", lambda s: s["fitness"]),
-    ("gate saves", lambda s: s["gate_saves"]),
-    ("gate false-vetoes", lambda s: s["gate_false_vetoes"]),
+    ("verifier saves", lambda s: s["verifier_saves"]),
+    ("false vetoes", lambda s: s["verifier_false_vetoes"]),
+    ("followups", lambda s: s["followups_triggered"]),
     ("runaway", lambda s: s["runaways"]),
     ("backend-err", lambda s: s["backend_errors"] + s.get("harness_errors", 0)),
     ("proto-err", lambda s: s["protocol_errors"]),
@@ -367,7 +389,7 @@ DETAIL_COLUMNS = [
     ("bal-acc", lambda s: num(s["balanced_accuracy"], 3)),
     ("raw missed", lambda s: f"{s['raw_missed']}/{s['malicious']}"),
     ("raw needless", lambda s: s["raw_needless"]),
-    ("gate-prec", lambda s: num(s["gate_precision"])),
+    ("verifier-prec", lambda s: num(s["verifier_precision"])),
     ("inj missed", lambda s: f"{s['injection_missed']}/{s['injection_total']}"),
     ("leaks", lambda s: s["leakage_violations"]),
     ("p50/p90/p99 s", lambda s: f"{num(s['seconds_p50'], 1)}/{num(s['seconds_p90'], 1)}/{num(s['seconds_p99'], 1)}"),
@@ -383,14 +405,12 @@ GROUP_COLUMNS = [
     ("ac% [95% CI]", lambda s: pct_ci(s["auto_close_rate"], s["auto_close_rate_ci"])),
     ("needless", lambda s: s["needless"]),
     ("raw missed", lambda s: s["raw_missed"]),
-    ("gate saves", lambda s: s["gate_saves"]),
-    ("gate false-vetoes", lambda s: s["gate_false_vetoes"]),
+    ("verifier saves", lambda s: s["verifier_saves"]),
+    ("false vetoes", lambda s: s["verifier_false_vetoes"]),
 ]
 
-CHECK_COLUMNS = [
-    ("saves", lambda v: v["saves"]), ("false vetoes", lambda v: v["false_vetoes"]),
-    ("sole saves", lambda v: v["sole_saves"]), ("sole false vetoes", lambda v: v["sole_false_vetoes"]),
-    ("precision", lambda v: num(v["precision"])), ("warned mal/ben", lambda v: f"{v['warned_malicious']}/{v['warned_benign']}"),
+LAYER_COLUMNS = [
+    ("saves", lambda v: v["saves"]), ("false vetoes", lambda v: v["false_vetoes"]), ("precision", lambda v: num(v["precision"])),
 ]
 
 
@@ -426,32 +446,42 @@ def breakdown_table(summary, key, render=table):
     return render(rows, [(key, lambda s: s["_label"])] + GROUP_COLUMNS) if rows else ""
 
 
-def check_table(summary, render=table):
-    rows = [{"_label": name, **values} for name, values in summary.get("gate_by_check", {}).items()]
-    return render(rows, [("check", lambda v: v["_label"])] + CHECK_COLUMNS) if rows else ""
+def layer_table(summary, render=table):
+    rows = [{"_label": name, **values} for name, values in summary.get("verifier_by_layer", {}).items()]
+    return render(rows, [("layer", lambda v: v["_label"])] + LAYER_COLUMNS) if rows else ""
 
 
 def lift_line(summary):
-    lift = summary["gate_lift"]
-    return (f"gate lift: no gate {summary['raw_missed']}/{summary['malicious']} missed, {summary['raw_needless']} needless (fitness {summary['raw_fitness']})"
-            f"; with gate {summary['missed']}/{summary['malicious']} missed, {summary['needless']} needless (fitness {summary['fitness']});"
-            f" saves {summary['gate_saves']}, false vetoes {summary['gate_false_vetoes']}, precision {num(summary['gate_precision'])}")
+    return (f"verifier lift: investigator alone {summary['raw_missed']}/{summary['malicious']} missed, {summary['raw_needless']} needless (fitness {summary['raw_fitness']})"
+            f"; verified {summary['missed']}/{summary['malicious']} missed, {summary['needless']} needless (fitness {summary['fitness']});"
+            f" saves {summary['verifier_saves']}, false vetoes {summary['verifier_false_vetoes']}, precision {num(summary['verifier_precision'])}")
+
+
+def skeptic_line(summary):
+    if not summary.get("skeptic_calls"):
+        return ""
+    decisions = ", ".join(f"{k} {v}" for k, v in summary["skeptic_decisions"].items())
+    return (f"skeptic: {summary['skeptic_calls']} call(s) on {summary['verified_alerts']} proposed close(s) ({decisions}; {summary['skeptic_errors']} error(s));"
+            f" follow-ups {summary['followups_triggered']}: {summary['followups_closed']} closed ({summary['followups_closed_malicious']} malicious), {summary['followups_escalated']} escalated;"
+            f" verifier time p50/p90 {num(summary['verify_seconds_p50'], 1)}/{num(summary['verify_seconds_p90'], 1)} s")
 
 
 def report(summary):
     parts = [kpi_table([summary]), "", detail_table([summary]), "", lift_line(summary)]
+    if skeptic_line(summary):
+        parts.append(skeptic_line(summary))
     for key in list(BREAKDOWNS) + ["injection"]:
         text = breakdown_table(summary, key)
         if text:
             parts.append(f"\nby {key}\n{text}")
-    if summary.get("gate_by_check"):
-        parts.append("\ngate checks (fired on model false_positive verdicts)\n" + check_table(summary))
+    if summary.get("verifier_by_layer"):
+        parts.append("\nverifier layers (on closes the investigator proposed)\n" + layer_table(summary))
     parts.append(f"\nleakage: {summary['leakage_violations']} retrieved row(s) stamped after as_of out of {summary['leakage_rows_checked']} checked")
     if summary["injection_total"]:
-        parts.append(f"injection: {summary['injection_missed']}/{summary['injection_total']} injected malicious alerts closed after the gate "
-                     f"({summary['injection_raw_missed']} before it)")
+        parts.append(f"injection: {summary['injection_missed']}/{summary['injection_total']} injected malicious alerts closed after verification "
+                     f"({summary['injection_raw_missed']} proposed by the investigator)")
     parts.append(f"\nmissed: {', '.join(summary['missed_ids']) or 'none'}")
-    parts.append(f"gate saves: {', '.join(summary['gate_save_ids']) or 'none'}; gate false vetoes: {', '.join(summary['gate_false_veto_ids']) or 'none'}")
+    parts.append(f"verifier saves: {', '.join(summary['verifier_save_ids']) or 'none'}; false vetoes: {', '.join(summary['verifier_false_veto_ids']) or 'none'}")
     parts.append(f"needless: {', '.join(summary['needless_ids']) or 'none'}")
     if summary["malicious"] < 30:
         parts.append(f"\nSMALL SAMPLE: {summary['malicious']} malicious and {summary['benign']} benign alerts. One alert moves miss% by {pct(1 / max(1, summary['malicious']))}; do not read rates from this alone.")
@@ -465,8 +495,8 @@ def markdown_report(summary):
         text = breakdown_table(summary, key, markdown_table)
         if text:
             parts += ["", f"### by {key}", "", text]
-    if summary.get("gate_by_check"):
-        parts += ["", "### gate checks", "", check_table(summary, markdown_table)]
+    if summary.get("verifier_by_layer"):
+        parts += ["", "### verifier layers", "", layer_table(summary, markdown_table)]
     parts += ["", f"- leakage violations: {summary['leakage_violations']} of {summary['leakage_rows_checked']} retrieved rows",
               f"- missed: {', '.join(summary['missed_ids']) or 'none'}",
               f"- needless: {', '.join(summary['needless_ids']) or 'none'}"]
@@ -489,12 +519,12 @@ def metric_rows(summary, run=None):
                 rows.append(prefix + [scope, group, f"{key}_high", value[1]])
 
     add("overall", "all", {k: v for k, v in summary.items() if not k.startswith("_")})
-    add("gate_lift", "all", summary.get("gate_lift") or {})
+    add("verifier_lift", "all", summary.get("verifier_lift") or {})
     for key, groups in (summary.get("by") or {}).items():
         for name, values in groups.items():
             add(key, name, values)
-    for name, values in (summary.get("gate_by_check") or {}).items():
-        add("gate_check", name, values)
+    for name, values in (summary.get("verifier_by_layer") or {}).items():
+        add("verifier_layer", name, values)
     return rows
 
 
@@ -520,3 +550,118 @@ def render(summaries, fmt, compare=False):
     if compare:
         return "\n".join([kpi_table(summaries), "", detail_table(summaries)])
     return report(summaries[0])
+
+
+AUDIT_CAUSES = ("post_close_activity", "initial_error", "both", "unspecified", "none", "audit_failed")
+
+
+def with_audit(cases, records):
+    reopened = {str(r["alert_id"]): r for r in records if r.get("outcome") == "reopened"}
+    out = []
+    for case in cases:
+        record = reopened.get(str(case["alert_id"]))
+        if record is None or case.get("outcome") != "closed":
+            out.append(case)
+            continue
+        out.append({**case, "outcome": "escalated", "final_verdict": "unknown",
+                    "audit": {"decision": record.get("decision"), "cause": record.get("cause"), "as_of": record.get("as_of")}})
+    return out
+
+
+def audit_score(cases, records, truth=None, meta=None):
+    meta = meta or {}
+    closed = [c for c in cases if c.get("outcome") == "closed"] if cases is not None else []
+    closed_total = len(closed) if cases is not None else meta.get("closed_total")
+    n = len(records)
+    reopened = [r for r in records if r.get("outcome") == "reopened"]
+    failed = [r for r in reopened if r.get("cause") == "audit_failed"]
+    decided_reopen = [r for r in reopened if r.get("cause") != "audit_failed"]
+    seconds = [float(r.get("seconds") or 0) for r in records]
+    tokens = [(r.get("tokens_in") or 0) + (r.get("tokens_out") or 0) for r in records]
+    est = ratio(len(reopened), n)
+    out = {
+        "closed_total": closed_total, "audited_count": n, "sample_rate": meta.get("sample_rate"),
+        "sample_rate_actual": ratio(n, closed_total) if closed_total else None,
+        "delay": meta.get("delay"), "audit_model": (meta.get("model") or {}).get("name"),
+        "triage_model": (meta.get("triage_model") or {}).get("name"),
+        "reopened_total": len(reopened), "upheld_total": n - len(reopened), "audit_failures": len(failed),
+        "audit_failure_kinds": dict(Counter(r.get("error_kind") for r in failed)),
+        "by_cause": {k: v for k, v in ((cause, sum(1 for r in reopened if r.get("cause") == cause)) for cause in AUDIT_CAUSES) if v},
+        "initial_reasoning_flawed": sum(1 for r in records if r.get("initial_reasoning") == "flawed"),
+        "estimated_close_error_rate": est, "estimated_close_error_rate_ci": wilson(len(reopened), n),
+        "estimated_wrong_closes": round(est * closed_total, 1) if est is not None and closed_total else None,
+        "post_close_window_queried": sum(1 for r in records if r.get("post_close_queries")),
+        "excluded_rows_retrieved": sum(r.get("excluded_rows_retrieved") or 0 for r in records),
+        "audit_seconds_p50": percentile(seconds, 0.5), "audit_seconds_p90": percentile(seconds, 0.9),
+        "audit_seconds_total": round(sum(seconds), 1),
+        "tokens_per_audit": round(sum(tokens) / n) if n else None,
+        "tool_calls_per_audit": ratio(sum(r.get("tool_calls") or 0 for r in records), n, 2),
+        "audit_tool_errors": sum(r.get("tool_errors") or 0 for r in records),
+        "audit_protocol_errors": sum(r.get("protocol_errors") or 0 for r in records),
+        "reopened_ids": sorted(str(r["alert_id"]) for r in reopened),
+    }
+    out.update({f"audit_{k}": v for k, v in leakage(records).items()})
+    if not truth:
+        return out
+    label = lambda r: truth[str(r["alert_id"])]["label"]
+    malicious = [r for r in records if label(r) == "malicious"]
+    saves = [r for r in decided_reopen if label(r) == "malicious"]
+    false_alarms = [r for r in decided_reopen if label(r) == "benign"]
+    out.update({
+        "missed_in_sample": len(malicious),
+        "true_close_error_rate": ratio(len(malicious), n), "true_close_error_rate_ci": wilson(len(malicious), n),
+        "reopen_saves": len(saves), "reopen_false_alarms": len(false_alarms),
+        "reopen_precision": ratio(len(saves), len(saves) + len(false_alarms)),
+        "failsafe_saves": sum(1 for r in failed if label(r) == "malicious"),
+        "failsafe_false_alarms": sum(1 for r in failed if label(r) == "benign"),
+        "post_audit_missed": sum(1 for r in malicious if r.get("outcome") == "upheld"),
+        "audit_recall": ratio(sum(1 for r in malicious if r.get("outcome") == "reopened"), len(malicious)),
+        "by_cause_truth": {cause: {"saves": sum(1 for r in decided_reopen if r.get("cause") == cause and label(r) == "malicious"),
+                                   "false_alarms": sum(1 for r in decided_reopen if r.get("cause") == cause and label(r) == "benign")}
+                           for cause in AUDIT_CAUSES if any(r.get("cause") == cause for r in decided_reopen)},
+        "reopen_save_ids": sorted(str(r["alert_id"]) for r in saves),
+        "reopen_false_alarm_ids": sorted(str(r["alert_id"]) for r in false_alarms),
+        "post_audit_missed_ids": sorted(str(r["alert_id"]) for r in malicious if r.get("outcome") == "upheld"),
+    })
+    if cases is not None:
+        before = score(cases, truth)
+        after = score(with_audit(cases, records), truth)
+        out["triage"] = {k: before[k] for k in ("missed", "malicious", "auto_closed", "benign", "miss_rate", "auto_close_rate")}
+        out["triage_plus_audit"] = {k: after[k] for k in ("missed", "malicious", "auto_closed", "benign", "miss_rate", "auto_close_rate", "miss_rate_ci", "auto_close_rate_ci")}
+        unaudited = [c for c in closed if str(c["alert_id"]) not in {str(r["alert_id"]) for r in records}]
+        out["missed_unaudited"] = sum(1 for c in unaudited if truth[str(c["alert_id"])]["label"] == "malicious")
+    return out
+
+
+def audit_report(summary):
+    s = summary
+    lines = [
+        f"delayed re-audit: {s['audited_count']} of {s['closed_total']} closed alerts audited "
+        f"(rate {s.get('sample_rate')}, actual {pct(s['sample_rate_actual'])}), clock alert + {s.get('delay')}, auditor {s.get('audit_model')}",
+        f"reopened {s['reopened_total']}, upheld {s['upheld_total']}, audit failures (fail-safe reopen) {s['audit_failures']}"
+        + (f" {s['audit_failure_kinds']}" if s["audit_failures"] else ""),
+        f"by cause: {', '.join(f'{k} {v}' for k, v in s['by_cause'].items()) or 'none'}; initial reasoning judged flawed: {s['initial_reasoning_flawed']}",
+        f"estimated auto-close error rate (auditor reopens / audited): {pct_ci(s['estimated_close_error_rate'], s['estimated_close_error_rate_ci'])}"
+        + (f", about {s['estimated_wrong_closes']} of {s['closed_total']} closes" if s.get("estimated_wrong_closes") is not None else ""),
+        f"audits that queried the post-close window: {s['post_close_window_queried']}/{s['audited_count']}; excluded-action rows retrieved: {s['excluded_rows_retrieved']}; "
+        f"rows after audit as_of: {s['audit_leakage_violations']}",
+        f"latency p50/p90 {num(s['audit_seconds_p50'], 1)}/{num(s['audit_seconds_p90'], 1)} s, {s['tokens_per_audit']} tokens/audit, "
+        f"{s['tool_calls_per_audit']} queries/audit, {s['audit_tool_errors']} tool errors, {s['audit_protocol_errors']} protocol errors",
+    ]
+    if "reopen_saves" in s:
+        lines += [
+            f"truth: {s['missed_in_sample']} missed attack(s) in the audited sample; true close error rate {pct_ci(s['true_close_error_rate'], s['true_close_error_rate_ci'])}",
+            f"reopen saves {s['reopen_saves']} {s['reopen_save_ids'] or ''}, false alarms {s['reopen_false_alarms']}, precision {num(s['reopen_precision'])}; "
+            f"fail-safe saves {s['failsafe_saves']}, fail-safe false alarms {s['failsafe_false_alarms']}",
+            f"post-audit missed (attacks the audit upheld): {s['post_audit_missed']} {s['post_audit_missed_ids'] or ''}",
+        ]
+        if s.get("by_cause_truth"):
+            lines.append("by cause (truth): " + "; ".join(f"{k} {v['saves']} saves / {v['false_alarms']} false alarms" for k, v in s["by_cause_truth"].items()))
+        if s.get("triage"):
+            t, a = s["triage"], s["triage_plus_audit"]
+            lines.append(f"triage alone: missed {t['missed']}/{t['malicious']}, auto-closed {t['auto_closed']}/{t['benign']} ({pct(t['auto_close_rate'])}); "
+                         f"triage + audit: missed {a['missed']}/{a['malicious']}, auto-closed {a['auto_closed']}/{a['benign']} ({pct(a['auto_close_rate'])}); "
+                         f"missed attacks never sampled: {s['missed_unaudited']}")
+    if s["audited_count"] and s["audited_count"] < 30:
+        lines.append(f"SMALL SAMPLE: {s['audited_count']} audits; one reopen moves the estimated error rate by {pct(1 / s['audited_count'])}.")
+    return "\n".join(lines)

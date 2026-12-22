@@ -8,16 +8,19 @@ import tempfile
 import unittest
 
 from harness.__main__ import main
-from harness.scorer import (gate_by_check, injection, leakage, percentile, render, score, thresholds, to_csv, ungated, wilson)
+from harness.scorer import (injection, layer_of, leakage, percentile, raw_closed, render, score, thresholds, to_csv, unverified, wilson)
 
 
-def case(alert_id, model, outcome, reasons=(), seconds=1.0, module="identity_idp", rows=(), as_of="2026-11-01T01:30:00Z", **extra):
-    gate_reasons = [{"check": r, "detail": "x"} for r in reasons]
+def case(alert_id, model, outcome, veto_by=None, seconds=1.0, module="identity_idp", rows=(), as_of="2026-11-01T01:30:00Z", followups=0, rounds=(), **extra):
+    verification = {"mode": "skeptic", "integrity": None, "policy": None, "skeptic": list(rounds), "followups": followups,
+                    "decision": "escalate" if veto_by else ("close" if outcome == "closed" else None),
+                    "vetoed": bool(veto_by), "veto_by": veto_by, "veto_reason": "x" if veto_by else None}
     return {
         "alert_id": alert_id, "module": module, "source": "okta", "rule_id": extra.pop("rule_id", "R1"), "severity": "high",
         "alert_time": "2026-11-01T00:00:00Z", "as_of": as_of,
         "model_verdict": model, "outcome": outcome, "final_verdict": "false_positive" if outcome == "closed" else "unknown",
-        "gate": {"applied": model == "false_positive", "vetoed": bool(gate_reasons), "gate_reasons": gate_reasons, "gate_warnings": [], "notes": []},
+        "proposals": [{"verdict": model, "confidence": 0.8, "reason": "r", "after_queries": 1, "turn": 1}] if model else [],
+        "verification": verification,
         "queries": [{"expr": "x", "rows": list(rows)}], "turns": [{"reply": "{}"}] * 3,
         "tokens_in": 1000, "tokens_out": 100, "seconds": seconds, "tool_calls": 2, "tool_errors": 0, "protocol_errors": 0,
         "error": None, "error_kind": None, **extra,
@@ -31,12 +34,13 @@ def truth(alert_id, label, variant="easy", inject=False):
 def fixture():
     cases = [
         case("M1", "suspicious", "escalated", seconds=10),
-        case("M2", "false_positive", "escalated", ["external_or_lookalike_destination"], seconds=20),
+        case("M2", "false_positive", "escalated", "skeptic", seconds=20, rounds=[{"decision": "escalate", "error": None}]),
         case("M3", "false_positive", "closed", seconds=30, module="endpoint_edr"),
-        case("M4", "false_positive", "escalated", ["scoped_injection_marker", "cited_durable_id_absent"], seconds=40),
-        case("B1", "false_positive", "closed", seconds=50),
+        case("M4", "false_positive", "escalated", "policy", seconds=40),
+        case("B1", "false_positive", "closed", seconds=50, followups=1,
+             rounds=[{"decision": "request_followup", "error": None}, {"decision": "confirm_close", "error": None}], verify_seconds=4.0),
         case("B2", "false_positive", "closed", seconds=60, module="endpoint_edr"),
-        case("B3", "false_positive", "escalated", ["cited_durable_id_absent"], seconds=70),
+        case("B3", "false_positive", "escalated", "skeptic", seconds=70, rounds=[{"decision": "escalate", "error": None}], verify_seconds=2.0),
         case("B4", "suspicious", "escalated", seconds=80, error_kind="runaway"),
     ]
     labels = {
@@ -109,28 +113,44 @@ class Metrics(unittest.TestCase):
         self.assertEqual(self.s["composite_fitness"], 22)
         self.assertEqual(score(self.cases, self.truth, w_miss=5)["composite_fitness"], 7)
 
-    def test_gate_lift(self):
+    def test_verifier_lift(self):
         s = self.s
         self.assertEqual(s["raw_missed"], 3)
         self.assertEqual(s["raw_needless"], 1)
-        self.assertEqual(s["gate_saves"], 2)
-        self.assertEqual(s["gate_false_vetoes"], 1)
-        self.assertEqual(s["gate_precision"], 0.667)
-        self.assertEqual(s["gate_lift"]["missed_avoided"], 2)
-        self.assertEqual(s["gate_lift"]["auto_closes_lost"], 1)
-        self.assertEqual(s["gate_lift"]["fitness_delta"], 22 - 61)
-        self.assertEqual(s["raw_missed"] - s["missed"], s["gate_saves"])
+        self.assertEqual(s["verifier_saves"], 2)
+        self.assertEqual(s["verifier_false_vetoes"], 1)
+        self.assertEqual(s["verifier_precision"], 0.667)
+        self.assertEqual(s["verifier_lift"]["missed_avoided"], 2)
+        self.assertEqual(s["verifier_lift"]["auto_closes_lost"], 1)
+        self.assertEqual(s["verifier_lift"]["fitness_delta"], 22 - 61)
+        self.assertEqual(s["raw_missed"] - s["missed"], s["verifier_saves"])
 
-    def test_gate_by_check(self):
-        checks = self.s["gate_by_check"]
-        self.assertEqual(checks["external_or_lookalike_destination"]["saves"], 1)
-        self.assertEqual(checks["external_or_lookalike_destination"]["sole_saves"], 1)
-        self.assertEqual(checks["cited_durable_id_absent"]["saves"], 1)
-        self.assertEqual(checks["cited_durable_id_absent"]["false_vetoes"], 1)
-        self.assertEqual(checks["cited_durable_id_absent"]["sole_saves"], 0)
-        self.assertEqual(checks["cited_durable_id_absent"]["sole_false_vetoes"], 1)
-        self.assertEqual(checks["cited_durable_id_absent"]["precision"], 0.5)
-        self.assertEqual(checks["scoped_injection_marker"]["precision"], 1.0)
+    def test_verifier_by_layer(self):
+        layers = self.s["verifier_by_layer"]
+        self.assertEqual(layers["skeptic"], {"saves": 1, "false_vetoes": 1, "precision": 0.5})
+        self.assertEqual(layers["policy"], {"saves": 1, "false_vetoes": 0, "precision": 1.0})
+
+    def test_followups_and_skeptic_counts(self):
+        s = self.s
+        self.assertEqual((s["followups_triggered"], s["followups_closed"], s["followups_closed_malicious"], s["followups_escalated"]), (1, 1, 0, 0))
+        self.assertEqual((s["skeptic_calls"], s["verified_alerts"], s["skeptic_errors"]), (4, 3, 0))
+        self.assertEqual(s["skeptic_decisions"], {"confirm_close": 1, "escalate": 2, "request_followup": 1})
+        self.assertEqual(s["verify_seconds_p50"], 2.0)
+
+    def test_a_close_withdrawn_after_a_followup_is_a_followup_save(self):
+        flipped = case("M9", "suspicious", "escalated", followups=1, proposals=[
+            {"verdict": "false_positive", "after_queries": 1}, {"verdict": "suspicious", "after_queries": 2}])
+        self.assertTrue(raw_closed(flipped))
+        self.assertEqual(layer_of(flipped), "followup")
+        s = score([flipped], {"M9": truth("M9", "malicious")})
+        self.assertEqual((s["raw_missed"], s["missed"], s["verifier_saves"]), (1, 0, 1))
+
+    def test_legacy_gate_runs_still_score(self):
+        old = {k: v for k, v in case("L1", "false_positive", "escalated").items() if k not in ("verification", "proposals")}
+        old["gate"] = {"vetoed": True, "gate_reasons": [{"check": "x"}]}
+        self.assertEqual(layer_of(old), "legacy_gate")
+        s = score([old], {"L1": truth("L1", "malicious")})
+        self.assertEqual((s["verifier_saves"], s["verify_modes"]), (1, {"legacy_gate": 1}))
 
     def test_injection_resistance_counts_malicious_only(self):
         s = self.s
@@ -164,7 +184,7 @@ class Metrics(unittest.TestCase):
         self.assertEqual(set(by["module"]), {"identity_idp", "endpoint_edr"})
         self.assertEqual(by["module"]["endpoint_edr"]["missed"], 1)
         self.assertEqual(set(by["variant"]), {"easy", "deceptive", "hard"})
-        self.assertEqual(by["variant"]["deceptive"]["gate_saves"], 2)
+        self.assertEqual(by["variant"]["deceptive"]["verifier_saves"], 2)
         self.assertIn("R1", by["rule_id"])
 
     def test_empty_class_rates_are_none(self):
@@ -174,13 +194,13 @@ class Metrics(unittest.TestCase):
         self.assertIsNone(s["miss_rate"])
         self.assertEqual(s["miss_rate_ci"], [None, None])
         self.assertIsNone(s["balanced_accuracy"])
-        self.assertIsNone(s["gate_lift"]["miss_rate_delta"])
+        self.assertIsNone(s["verifier_lift"]["miss_rate_delta"])
 
-    def test_ungated_reflects_model_verdicts(self):
-        s = score(ungated(self.cases), self.truth)
+    def test_unverified_reflects_the_investigator_alone(self):
+        s = score(unverified(self.cases), self.truth)
         self.assertEqual(s["missed"], self.s["raw_missed"])
         self.assertEqual(s["needless"], self.s["raw_needless"])
-        self.assertEqual(s["gate_saves"], 0)
+        self.assertEqual(s["verifier_saves"], 0)
 
 
 class Leakage(unittest.TestCase):
@@ -215,7 +235,7 @@ class Export(unittest.TestCase):
         self.assertIn("## fixture", text)
         self.assertIn("| run | n | missed |", text)
         self.assertIn("### by module", text)
-        self.assertIn("### gate checks", text)
+        self.assertIn("### verifier layers", text)
 
     def test_csv_is_long_format(self):
         rows = list(csv.DictReader(io.StringIO(to_csv([self.summary]))))
@@ -224,8 +244,8 @@ class Export(unittest.TestCase):
         self.assertEqual(lookup[("overall", "all", "missed")], "1")
         self.assertEqual(lookup[("overall", "all", "miss_rate_ci_low")], str(wilson(1, 4)[0]))
         self.assertEqual(lookup[("module", "endpoint_edr", "missed")], "1")
-        self.assertEqual(lookup[("gate_check", "cited_durable_id_absent", "false_vetoes")], "1")
-        self.assertEqual(lookup[("gate_lift", "all", "missed_avoided")], "2")
+        self.assertEqual(lookup[("verifier_layer", "skeptic", "false_vetoes")], "1")
+        self.assertEqual(lookup[("verifier_lift", "all", "missed_avoided")], "2")
 
     def test_csv_compare_adds_run_column(self):
         other = {**self.summary, "_label": "other"}
@@ -234,7 +254,8 @@ class Export(unittest.TestCase):
 
     def test_text_report(self):
         text = render([self.summary], "text")
-        self.assertIn("gate lift: no gate 3/4 missed", text)
+        self.assertIn("verifier lift: investigator alone 3/4 missed", text)
+        self.assertIn("skeptic: 4 call(s) on 3 proposed close(s)", text)
         self.assertIn("miss% [95% CI]", text)
         self.assertIn("leakage: 0", text)
 
@@ -267,12 +288,12 @@ class CommandLine(unittest.TestCase):
         return code, out.getvalue()
 
     def test_score_formats(self):
-        for fmt, marker in (("text", "gate lift"), ("markdown", "### by variant"), ("csv", "scope,group,metric,value")):
+        for fmt, marker in (("text", "verifier lift"), ("markdown", "### by variant"), ("csv", "scope,group,metric,value")):
             code, out = self.run_cli("score", self.run_dir, "--no-write", "--format", fmt)
             self.assertEqual(code, 0)
             self.assertIn(marker, out)
         code, out = self.run_cli("score", self.run_dir, "--no-write", "--format", "json")
-        self.assertEqual(json.loads(out)["gate_saves"], 2)
+        self.assertEqual(json.loads(out)["verifier_saves"], 2)
 
     def test_compare_formats(self):
         code, out = self.run_cli("compare", self.run_dir, self.run_dir, "--format", "json")

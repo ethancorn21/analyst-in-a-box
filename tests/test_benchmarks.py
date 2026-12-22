@@ -10,7 +10,7 @@ from datetime import timedelta
 
 from harness.adapter import JsonlReplayAdapter
 from harness.clock import parse_time
-from harness.gate import load_config
+from harness.policy import load_policy
 from harness.runner import as_of_for, load_alerts
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -131,12 +131,12 @@ class Generator(unittest.TestCase):
                     for event in world.events[before:]:
                         self.assertGreater(parse_time(event["@timestamp"]), moment + timedelta(hours=2), event)
 
-    def test_dataset_files_and_gate_config(self):
-        for name in ("alerts.jsonl", "truth.jsonl", "events.jsonl", "adapter_contract.md", "gate.yaml"):
+    def test_dataset_files_and_policy(self):
+        for name in ("alerts.jsonl", "truth.jsonl", "events.jsonl", "adapter_contract.md", "policy.yaml"):
             self.assertTrue(os.path.exists(os.path.join(self.tmp, name)), name)
-        config = load_config(os.path.join(self.tmp, "gate.yaml"))
+        config = load_policy(os.path.join(self.tmp, "policy.yaml"))
         self.assertEqual(config["org_domains"], [generator.ORG])
-        self.assertIn("111122223333", config["org_tenants"])
+        self.assertEqual(config["allowed_external_domains"], [v.lower() for v in generator.ALLOWED_VENDORS])
         with open(os.path.join(self.tmp, "adapter_contract.md"), encoding="utf-8") as handle:
             contract = handle.read()
         self.assertNotIn("{", contract.replace("{{", ""))
@@ -199,11 +199,10 @@ class SoclabImport(unittest.TestCase):
         self.assertLessEqual(parse_time(self.stats["snapshot"]), parse_time("2026-10-26T01:00:00Z"))
         self.assertEqual(next(e for e in events if e["event.action"] == "device_registration")["device.id"], "d1")
 
-    def test_gate_config_loads(self):
-        config = load_config(os.path.join(self.out, "gate.yaml"))
+    def test_policy_loads_with_the_org_domain_only(self):
+        config = load_policy(os.path.join(self.out, "policy.yaml"))
         self.assertEqual(config["org_domains"], [importer.ORG_DOMAIN])
-        self.assertIn("mailbox.forward_to", config["fields"]["destination"])
-        self.assertIn("ticket.identity_verification", config["fields"]["verification"])
+        self.assertEqual(config["blocked_rules"], [])
 
 
 if __name__ == "__main__":

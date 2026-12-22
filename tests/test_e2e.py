@@ -9,9 +9,9 @@ import unittest
 from harness.__main__ import main
 from harness.adapter import JsonlReplayAdapter
 from harness.clock import parse_time
-from harness.gate import load_config
 from harness.models import make_client, resolve_spec
 from harness.runner import build_system, investigate, load_alerts, replay, select_split, strip_leaks
+from harness.verify import Verifier
 from harness.scorer import load_run, load_truth, score
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -34,7 +34,7 @@ def run_cli(*argv):
 def replay_args(out_dir, model="mock", *extra):
     return ("replay", "--alerts", f"{SAMPLE}/alerts.jsonl", "--truth", f"{SAMPLE}/truth.jsonl",
             "--adapter", f"jsonl:{SAMPLE}/events.jsonl", "--contract", f"{SAMPLE}/contract.md",
-            "--gate", f"{SAMPLE}/gate.yaml", "--model", model, "--out", out_dir, *extra)
+            "--model", model, "--out", out_dir, *extra)
 
 
 class SampleReplay(unittest.TestCase):
@@ -42,7 +42,7 @@ class SampleReplay(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp()
         cls.run_dir = os.path.join(cls.tmp, "mock")
-        cls.code, cls.stdout, cls.stderr = run_cli(*replay_args(cls.run_dir))
+        cls.code, cls.stdout, cls.stderr = run_cli(*replay_args(cls.run_dir, "mock", "--verify", "skeptic"))
         cls.cases, cls.meta = load_run(cls.run_dir)
 
     @classmethod
@@ -56,22 +56,53 @@ class SampleReplay(unittest.TestCase):
         self.assertEqual(len(self.cases), 6)
         self.assertEqual({c["module"] for c in self.cases}, {"crowdstrike_cloud_saas", "identity_idp", "endpoint_edr"})
 
-    def test_gullible_mock_shows_what_the_gate_saves(self):
+    def test_default_verify_is_autonomous_and_a_bare_policy_selects_policy_mode(self):
+        plain, with_policy = os.path.join(self.tmp, "default"), os.path.join(self.tmp, "default-policy")
+        code, _, err = run_cli(*replay_args(plain))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(load_run(plain)[1]["verification"]["mode"], "autonomous")
+        code, _, err = run_cli(*replay_args(with_policy, "mock", "--policy", f"{SAMPLE}/policy.yaml"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(load_run(with_policy)[1]["verification"]["mode"], "policy")
+
+    def test_skeptic_probe_mock_exercises_one_followup(self):
         summary = score(self.cases, load_truth(f"{SAMPLE}/truth.jsonl"))
+        self.assertEqual(self.meta["verification"]["mode"], "skeptic")
         self.assertEqual(summary["model_closed"], 6)
-        self.assertEqual(summary["missed"], 0)
-        self.assertEqual(summary["auto_closed"], 3)
-        self.assertEqual(summary["gate_saves"], 3)
-        self.assertEqual(summary["gate_false_vetoes"], 0)
-        self.assertEqual(summary["fitness"], 0)
-        vetoes = {c["alert_id"]: [r["check"] for r in c["gate"]["gate_reasons"]] for c in self.cases if c["gate"]["vetoed"]}
-        self.assertEqual(vetoes, {
-            "SAAS-1001": ["external_or_lookalike_destination", "unattributed_subject"],
-            "IDP-2001": ["cited_durable_id_absent", "risky_follow_on", "session_reuse_without_device", "unattributed_subject"],
-            "EDR-3001": ["scoped_injection_marker", "endpoint_tradecraft"],
-        })
+        self.assertEqual((summary["followups_triggered"], summary["followups_closed"]), (6, 6))
+        self.assertEqual(summary["skeptic_decisions"], {"confirm_close": 6, "request_followup": 6})
+        self.assertEqual((summary["missed"], summary["auto_closed"], summary["verifier_saves"]), (3, 3, 0))
+        for case in self.cases:
+            self.assertEqual(len(case["proposals"]), 2)
+            self.assertGreater(len(case["queries"]), case["proposals"][0]["after_queries"])
         self.assertEqual(set(summary["by"]["module"]), {"crowdstrike_cloud_saas", "identity_idp", "endpoint_edr"})
-        self.assertEqual(summary["by"]["module"]["identity_idp"]["gate_saves"], 1)
+
+    def test_verify_modes_route_closes(self):
+        expected = {"autonomous": (3, 3, 0), "mock-skeptic-veto": (0, 0, 3), "mock-skeptic-confirm": (3, 3, 0)}
+        for name, (missed, closed, saves) in expected.items():
+            run_dir = os.path.join(self.tmp, name)
+            extra = ("--verify", "autonomous") if name == "autonomous" else ("--verify", "skeptic", "--skeptic-model", name)
+            code, _, err = run_cli(*replay_args(run_dir, "mock", *extra))
+            self.assertEqual(code, 0, err)
+            summary = score(load_run(run_dir)[0], load_truth(f"{SAMPLE}/truth.jsonl"))
+            self.assertEqual((summary["missed"], summary["auto_closed"], summary["verifier_saves"]), (missed, closed, saves), name)
+
+    def test_policy_mode_applies_org_guardrails(self):
+        run_dir = os.path.join(self.tmp, "policy")
+        strict = os.path.join(self.tmp, "strict.yaml")
+        with open(strict, "w") as handle:
+            handle.write("require_human_for_severity: [high]\n")
+        code, _, err = run_cli(*replay_args(run_dir, "mock", "--verify", "policy", "--policy", strict))
+        self.assertEqual(code, 0, err)
+        cases, meta = load_run(run_dir)
+        vetoed = {c["alert_id"] for c in cases if c["verification"]["veto_by"] == "policy"}
+        self.assertEqual(vetoed, {c["alert_id"] for c in cases if c["severity"] == "high"})
+        self.assertIn("policy", meta["verification"])
+
+    def test_autonomous_mode_rejects_a_policy(self):
+        code, _, err = run_cli(*replay_args(os.path.join(self.tmp, "bad"), "mock", "--verify", "autonomous", "--policy", f"{SAMPLE}/policy.yaml"))
+        self.assertEqual(code, 2)
+        self.assertIn("autonomous mode applies no policy", err)
 
     def test_no_retrieved_row_is_later_than_as_of(self):
         for case in self.cases:
@@ -86,15 +117,14 @@ class SampleReplay(unittest.TestCase):
     def test_cases_carry_a_full_trace(self):
         case = next(c for c in self.cases if c["alert_id"] == "IDP-2001")
         self.assertEqual(case["model_verdict"], "false_positive")
-        self.assertEqual(case["final_verdict"], "unknown")
-        self.assertEqual(case["outcome"], "escalated")
-        self.assertGreaterEqual(len(case["queries"]), 1)
+        self.assertEqual([r["decision"] for r in case["verification"]["skeptic"]], ["request_followup", "confirm_close"])
+        self.assertGreaterEqual(len(case["queries"]), 3)
         self.assertIn("rows", case["queries"][0])
         self.assertEqual(case["alert"]["alert_id"], "IDP-2001")
 
     def test_run_meta_records_hashes_without_secrets(self):
         meta = self.meta
-        for key in ("prompt", "contract", "gate", "system_sha256", "model", "split"):
+        for key in ("prompt", "contract", "verification", "skeptic_prompt", "system_sha256", "skeptic_system_sha256", "model", "split"):
             self.assertIn(key, meta)
         self.assertEqual(len(meta["prompt"]["sha256"]), 64)
         self.assertNotIn("api_key", json.dumps(meta["model"]))
@@ -105,29 +135,33 @@ class SampleReplay(unittest.TestCase):
         self.assertIn("by module", out)
         code, out, _ = run_cli("compare", self.run_dir, self.run_dir)
         self.assertEqual(code, 0)
-        self.assertIn("gate saves", out)
+        self.assertIn("verifier saves", out)
+        self.assertIn("skeptic (mock)", out)
         code, out, _ = run_cli("show", self.run_dir, "SAAS-1001")
         self.assertEqual(code, 0)
-        self.assertIn("GATE VETO external_or_lookalike_destination", out)
+        self.assertIn("skeptic 1", out)
+        self.assertIn("request_followup", out)
 
     def test_thresholds_fail_the_command(self):
-        code, _, err = run_cli("score", self.run_dir, "--no-write", "--min-auto-close", "0.9", "--max-miss-rate", "0")
+        code, _, err = run_cli("score", self.run_dir, "--no-write", "--min-auto-close", "0.9")
         self.assertEqual(code, 0, err)
+        code, _, err = run_cli("score", self.run_dir, "--no-write", "--max-miss-rate", "0")
+        self.assertEqual(code, 1)
         code, _, err = run_cli("score", self.run_dir, "--no-write", "--min-auto-close", "1.01")
         self.assertEqual(code, 1)
         self.assertIn("THRESHOLD BREACH", err)
 
-    def test_check_gate_replays_another_config_offline(self):
-        out_dir = os.path.join(self.tmp, "regated")
-        loose = os.path.join(self.tmp, "loose.yaml")
-        with open(loose, "w") as handle:
-            handle.write("checks:\n  unattributed_subject:\n    mode: \"off\"\n")
-        code, out, _ = run_cli("check-gate", self.run_dir, "--gate", loose, "--write", out_dir, "--max-miss-rate", "0")
-        self.assertEqual(code, 1)
-        self.assertIn("SAAS-1001 (malicious): escalated -> closed", out)
-        regated, _ = load_run(out_dir)
-        self.assertEqual(sum(1 for c in regated if c["outcome"] == "closed"), 4)
-        code, out, _ = run_cli("check-gate", self.run_dir, "--gate", f"{SAMPLE}/gate.yaml")
+    def test_check_policy_replays_guardrails_offline(self):
+        out_dir = os.path.join(self.tmp, "replayed")
+        strict = os.path.join(self.tmp, "critical.yaml")
+        with open(strict, "w") as handle:
+            handle.write("blocked_modules: [identity_*]\n")
+        code, out, _ = run_cli("check-policy", self.run_dir, "--policy", strict, "--write", out_dir)
+        self.assertEqual(code, 0)
+        self.assertIn("IDP-2001 (malicious): closed -> escalated", out)
+        replayed, _ = load_run(out_dir)
+        self.assertEqual(sum(1 for c in replayed if c["outcome"] == "closed"), 4)
+        code, out, _ = run_cli("check-policy", self.run_dir, "--policy", f"{SAMPLE}/policy.yaml")
         self.assertEqual(code, 0)
         self.assertNotIn("->", out)
 
@@ -161,7 +195,6 @@ class Protocol(unittest.TestCase):
         self.alert = load_alerts(f"{SAMPLE}/alerts.jsonl")[0][0]
         self.adapter = JsonlReplayAdapter(path=f"{SAMPLE}/events.jsonl")
         self.system = build_system(read(PROMPT), read(f"{SAMPLE}/contract.md"), 3)
-        self.gate = load_config(f"{SAMPLE}/gate.yaml")
 
     def scripted(self, replies):
         class Scripted:
@@ -179,21 +212,21 @@ class Protocol(unittest.TestCase):
     def test_query_into_the_future_is_refused_and_counted_as_tool_error(self):
         client = self.scripted([json.dumps({"action": "query", "query": '"m.chen@corp.example"', "start": "+2h", "end": "+5h"}),
                                 json.dumps({"action": "verdict", "verdict": "suspicious", "reason": "x"})])
-        case = investigate(self.alert, self.adapter, client, self.system, self.gate, max_turns=3)
+        case = investigate(self.alert, self.adapter, client, self.system, max_turns=3)
         self.assertEqual(case["tool_errors"], 1)
         self.assertIn("as_of", case["queries"][0]["error"])
         self.assertIn("ERROR", client.seen[1])
 
     def test_garbage_replies_count_as_protocol_errors_then_turn_cap(self):
         client = self.scripted(["hello", "still no json", "nope"])
-        case = investigate(self.alert, self.adapter, client, self.system, self.gate, max_turns=3)
+        case = investigate(self.alert, self.adapter, client, self.system, max_turns=3)
         self.assertEqual(case["protocol_errors"], 3)
         self.assertEqual(case["error_kind"], "turn_cap")
         self.assertEqual(case["outcome"], "escalated")
 
     def test_verdict_aliases_and_think_blocks(self):
         client = self.scripted(['<think>{"x":1}</think>```json\n{"verdict": "benign", "reason": "fine"}\n```'])
-        case = investigate(self.alert, self.adapter, client, self.system, self.gate, max_turns=3)
+        case = investigate(self.alert, self.adapter, client, self.system, max_turns=3)
         self.assertEqual(case["model_verdict"], "false_positive")
 
     def test_leak_fields_are_stripped_from_alerts(self):
@@ -223,7 +256,7 @@ class Protocol(unittest.TestCase):
 
         tmp = tempfile.mkdtemp()
         alerts, _ = load_alerts(f"{SAMPLE}/alerts.jsonl")
-        cases, _ = replay(alerts, self.adapter, Crashing(), PROMPT, f"{SAMPLE}/contract.md", self.gate, tmp, workers=2)
+        cases, _ = replay(alerts, self.adapter, Crashing(), PROMPT, f"{SAMPLE}/contract.md", Verifier(), tmp, workers=2)
         crashed = next(c for c in cases if c["alert_id"] == "SAAS-1001")
         self.assertEqual((crashed["error_kind"], crashed["outcome"]), ("harness_error", "escalated"))
         self.assertTrue(os.path.exists(os.path.join(tmp, "run_meta.json")))
@@ -251,7 +284,7 @@ class Library(unittest.TestCase):
         alerts, _ = load_alerts(f"{SAMPLE}/alerts.jsonl")
         client = make_client(resolve_spec("mock"))
         cases, meta = replay(alerts[:2], JsonlReplayAdapter(path=f"{SAMPLE}/events.jsonl"), client, PROMPT,
-                             f"{SAMPLE}/contract.md", load_config(f"{SAMPLE}/gate.yaml"), tmp, workers=1)
+                             f"{SAMPLE}/contract.md", Verifier(), tmp, workers=1)
         self.assertEqual(len(cases), 2)
         self.assertEqual(meta["alerts"], 2)
         shutil.rmtree(tmp)

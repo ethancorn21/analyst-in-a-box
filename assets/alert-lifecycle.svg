@@ -1,0 +1,170 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 296" width="880" height="296" role="img" aria-label="Alert lifecycle: Alert enters Primary Triage with read-only queries, suspicious or unknown escalates immediately, false positive auto-closes, and a 20 percent random sample receives a retroactive QA audit hours later by a different model to measure close accuracy and surface drift.">
+  <defs>
+    <style>
+      :root {
+        --bg: #fdfcfa;
+        --card: #f5f1e8;
+        --ink: #1c1b19;
+        --muted: #68655f;
+        --line: #cec9bf;
+        --rule: #e4e1db;
+        --pass: #2e6549;
+        --pass-bg: #ecf3ee;
+        --audit: #3b5970;
+        --audit-bg: #eef3f6;
+        --reopen: #96342f;
+        --reopen-bg: #f8ebea;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #211f1c;
+          --card: #2b2925;
+          --ink: #e6e1d6;
+          --muted: #9a958b;
+          --line: #4c4943;
+          --rule: #34312d;
+          --pass: #7eb899;
+          --pass-bg: #212e27;
+          --audit: #8daec7;
+          --audit-bg: #242c33;
+          --reopen: #dc7b75;
+          --reopen-bg: #342221;
+        }
+      }
+
+      .sans { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+      .frame { fill: var(--bg); stroke: var(--rule); stroke-width: 1; }
+      .node { fill: var(--card); stroke: var(--line); stroke-width: 1; }
+      .title { font-size: 13px; font-weight: 600; fill: var(--ink); }
+      .sub { font-size: 10.5px; fill: var(--muted); }
+      .lbl { font-size: 10px; fill: var(--muted); }
+      .pipe { fill: none; stroke: var(--line); stroke-width: 1.25; stroke-linecap: round; stroke-linejoin: round; }
+
+      @keyframes c1 { 0%, 30% { opacity: 1; } 33%, 98% { opacity: 0; } 100% { opacity: 1; } }
+      @keyframes c2 { 0%, 32% { opacity: 0; } 35%, 63% { opacity: 1; } 66%, 100% { opacity: 0; } }
+      @keyframes c3 { 0%, 65% { opacity: 0; } 68%, 97% { opacity: 1; } 100% { opacity: 0; } }
+      .cap-1 { animation: c1 12s infinite; }
+      .cap-2 { animation: c2 12s infinite; opacity: 0; }
+      .cap-3 { animation: c3 12s infinite; opacity: 0; }
+
+      @keyframes hi-close {
+        0%, 16% { stroke: var(--line); fill: var(--card); }
+        18%, 30% { stroke: var(--pass); fill: var(--pass-bg); }
+        34%, 100% { stroke: var(--line); fill: var(--card); }
+      }
+      @keyframes hi-audit {
+        0%, 42% { stroke: var(--line); fill: var(--card); }
+        44%, 56% { stroke: var(--audit); fill: var(--audit-bg); }
+        59%, 74% { stroke: var(--line); fill: var(--card); }
+        76%, 86% { stroke: var(--reopen); fill: var(--reopen-bg); }
+        90%, 100% { stroke: var(--line); fill: var(--card); }
+      }
+      @keyframes hi-queue {
+        0%, 86% { stroke: var(--line); fill: var(--card); }
+        88%, 97% { stroke: var(--reopen); fill: var(--reopen-bg); }
+        100% { stroke: var(--line); fill: var(--card); }
+      }
+      @keyframes hi-sample-pipe {
+        0%, 36% { stroke: var(--line); stroke-width: 1.25; }
+        38%, 45% { stroke: var(--audit); stroke-width: 1.6; }
+        48%, 68% { stroke: var(--line); stroke-width: 1.25; }
+        70%, 77% { stroke: var(--audit); stroke-width: 1.6; }
+        80%, 100% { stroke: var(--line); stroke-width: 1.25; }
+      }
+      @keyframes hi-reopen-pipe {
+        0%, 82% { stroke: var(--line); stroke-width: 1.25; }
+        84%, 96% { stroke: var(--reopen); stroke-width: 1.6; }
+        99%, 100% { stroke: var(--line); stroke-width: 1.25; }
+      }
+
+      .n-close { animation: hi-close 12s infinite; }
+      .n-audit { animation: hi-audit 12s infinite; }
+      .n-queue { animation: hi-queue 12s infinite; }
+      .p-sample { animation: hi-sample-pipe 12s infinite; }
+      .p-reopen { animation: hi-reopen-pipe 12s infinite; }
+    </style>
+
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 1.5 2 L 8.5 5 L 1.5 8 z" fill="var(--line)"/>
+    </marker>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="879" height="295" rx="6" class="frame"/>
+
+  <!-- Quiet Header -->
+  <text x="32" y="34" class="sans" font-size="12.5" font-weight="600" fill="var(--ink)">Alert Lifecycle</text>
+  <g class="cap-1">
+    <text x="848" y="34" text-anchor="end" class="sans" font-size="11" fill="var(--muted)"><tspan fill="var(--pass)">●</tspan>  1 / 3 · Live triage investigates &amp; auto-closes</text>
+  </g>
+  <g class="cap-2">
+    <text x="848" y="34" text-anchor="end" class="sans" font-size="11" fill="var(--muted)"><tspan fill="var(--audit)">●</tspan>  2 / 3 · 20% random QA audit (+6h) → confirms accuracy</text>
+  </g>
+  <g class="cap-3">
+    <text x="848" y="34" text-anchor="end" class="sans" font-size="11" fill="var(--muted)"><tspan fill="var(--reopen)">●</tspan>  3 / 3 · Audit finds miss / drift → logs finding &amp; reopens</text>
+  </g>
+  <line x1="32" y1="50" x2="848" y2="50" stroke="var(--rule)" stroke-width="1"/>
+
+  <!-- Pipes -->
+  <path class="pipe" d="M 134 122 H 170" marker-end="url(#arr)"/>
+  <path class="pipe" d="M 330 122 H 430" marker-end="url(#arr)"/>
+  <text x="383" y="113" text-anchor="middle" class="mono lbl">false_positive</text>
+
+  <!-- Primary Triage -> Analyst Queue (live escalation) -->
+  <path class="pipe" d="M 253 154 V 224 Q 253 232 261 232 H 694" marker-end="url(#arr)"/>
+  <text x="476" y="248" text-anchor="middle" class="mono lbl">suspicious / unknown (escalates live)</text>
+
+  <!-- Auto-Close -> Retroactive QA Audit (20% random, +6h) -->
+  <path class="pipe p-sample" stroke-dasharray="4 3" d="M 554 122 H 644" marker-end="url(#arr)"/>
+  <text x="601" y="110" text-anchor="middle" class="sans lbl">20% random</text>
+  <text x="601" y="137" text-anchor="middle" class="mono lbl">+6h audit</text>
+
+  <!-- Retroactive QA Audit -> Primary Output: Calibration KPIs -->
+  <path class="pipe" d="M 749 90 V 74" marker-end="url(#arr)"/>
+  <text x="749" y="66" text-anchor="middle" class="mono" font-size="9.5" fill="var(--audit)">accuracy CI &amp; drift log</text>
+
+  <!-- Retroactive QA Audit -> Analyst Queue (secondary cleanup reopen) -->
+  <path class="pipe p-reopen" stroke-dasharray="3 3" d="M 775 154 V 198" marker-end="url(#arr)"/>
+  <text x="785" y="180" text-anchor="start" class="mono lbl">reopen</text>
+
+  <!-- Moving Packets -->
+  <circle r="3.6" fill="var(--pass)" opacity="0">
+    <animate attributeName="opacity" values="0;1;1;0;0" keyTimes="0;0.02;0.27;0.30;1" dur="12s" repeatCount="indefinite"/>
+    <animateMotion keyPoints="0;0.24;1;1" keyTimes="0;0.09;0.26;1" calcMode="linear" dur="12s" repeatCount="indefinite"
+      path="M 134 122 H 176 M 330 122 H 436"/>
+  </circle>
+
+  <circle r="3.6" fill="var(--audit)" opacity="0">
+    <animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.36;0.38;0.54;0.57;1" dur="12s" repeatCount="indefinite"/>
+    <animateMotion keyPoints="0;0;1;1" keyTimes="0;0.37;0.54;1" calcMode="linear" dur="12s" repeatCount="indefinite"
+      path="M 554 122 H 650"/>
+  </circle>
+
+  <circle r="3.6" fill="var(--reopen)" opacity="0">
+    <animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.69;0.71;0.94;0.97;1" dur="12s" repeatCount="indefinite"/>
+    <animateMotion keyPoints="0;0;0.55;1;1" keyTimes="0;0.70;0.79;0.93;1" calcMode="linear" dur="12s" repeatCount="indefinite"
+      path="M 554 122 H 650 M 775 154 V 204"/>
+  </circle>
+
+  <!-- Nodes -->
+  <rect x="32" y="90" width="102" height="64" rx="5" class="node"/>
+  <text x="83" y="117" text-anchor="middle" class="sans title">Alert</text>
+  <text x="83" y="135" text-anchor="middle" class="mono sub">time = t</text>
+
+  <rect x="176" y="90" width="154" height="64" rx="5" class="node"/>
+  <text x="253" y="117" text-anchor="middle" class="sans title">Primary Triage</text>
+  <text x="253" y="135" text-anchor="middle" class="sans sub">read-only · anti-loop cap</text>
+
+  <rect x="436" y="90" width="118" height="64" rx="5" class="node n-close"/>
+  <text x="495" y="117" text-anchor="middle" class="sans title">Auto-Close</text>
+  <text x="495" y="135" text-anchor="middle" class="sans sub">agent decision</text>
+
+  <rect x="650" y="90" width="198" height="64" rx="5" class="node n-audit"/>
+  <text x="749" y="117" text-anchor="middle" class="sans title">Retroactive QA Audit</text>
+  <text x="749" y="135" text-anchor="middle" class="sans sub">new model · post-close window</text>
+
+  <rect x="702" y="204" width="146" height="56" rx="5" class="node n-queue"/>
+  <text x="775" y="228" text-anchor="middle" class="sans title">Analyst Queue</text>
+  <text x="775" y="245" text-anchor="middle" class="sans sub">trace + audit notes</text>
+</svg>

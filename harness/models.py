@@ -5,6 +5,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta
 
 from .miniyaml import load_file
 
@@ -29,6 +30,52 @@ REPLY_TOOL = {
             },
         },
     },
+}
+DECISION_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "decide",
+        "description": "Send your decision: the single JSON object the instructions ask for.",
+        "parameters": {
+            "type": "object",
+            "required": ["decision", "reason"],
+            "additionalProperties": True,
+            "properties": {
+                "decision": {"type": "string", "enum": ["confirm_close", "request_followup", "escalate"]},
+                "reason": {"type": "string"},
+                "question": {"type": "string"},
+            },
+        },
+    },
+}
+AUDIT_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "reply",
+        "description": "Send your reply: the single JSON object the instructions ask for.",
+        "parameters": {
+            "type": "object",
+            "required": ["action"],
+            "additionalProperties": True,
+            "properties": {
+                "action": {"type": "string", "enum": ["query", "verdict"]},
+                "query": {"type": "string"},
+                "start": {"type": "string"},
+                "end": {"type": "string"},
+                "decision": {"type": "string", "enum": ["uphold_close", "reopen_escalate"]},
+                "cause": {"type": "string", "enum": ["none", "post_close_activity", "initial_error", "both"]},
+                "initial_reasoning": {"type": "string", "enum": ["sound", "flawed"]},
+                "post_close_findings": {"type": "string"},
+                "confidence": {"type": "number"},
+                "reason": {"type": "string"},
+            },
+        },
+    },
+}
+TOOLS = {True: REPLY_TOOL, "reply": REPLY_TOOL, "decision": DECISION_TOOL, "audit": AUDIT_TOOL}
+MOCK_FOLLOW_ON = {
+    "oauth_consent", "mfa_method_added", "inbox_rule_created", "mail_forwarding_set", "file_shared", "scheduled_task_created",
+    "CreateAccessKey", "AttachUserPolicy", "PutRolePolicy", "StopLogging", "admin_role_assigned", "role_assignment",
 }
 SECRET_KEYS = ("api_key", "key", "token", "password", "secret")
 
@@ -56,7 +103,7 @@ def reply_objects(text):
             obj, length = decoder.raw_decode(text[position:])
         except ValueError:
             obj, length = None, 1
-        if isinstance(obj, dict) and ("action" in obj or "verdict" in obj):
+        if isinstance(obj, dict) and ("action" in obj or "verdict" in obj or "decision" in obj):
             yield obj
         position = text.find("{", position + length)
 
@@ -97,7 +144,7 @@ def reply_from_tool_args(raw):
         args = json.loads(raw)
     except ValueError:
         return raw
-    if not isinstance(args, dict) or args.get("action"):
+    if not isinstance(args, dict) or args.get("action") or "decision" in args:
         return raw
     action = "verdict" if "verdict" in args else "query" if "query" in args else None
     return json.dumps({"action": action, **args}) if action else raw
@@ -153,7 +200,7 @@ class OpenAIClient(ModelClient):
             body["temperature"] = self.spec["temperature"]
         body.update(self.spec.get("extra") or {})
         if self.spec.get("reply_tool"):
-            body["tools"] = [REPLY_TOOL]
+            body["tools"] = [TOOLS.get(self.spec["reply_tool"], REPLY_TOOL)]
             body["tool_choice"] = "required"
         headers = {"Authorization": f"Bearer {key}"} if key else {}
         data = post_json(base + "/chat/completions", body, headers, self.spec.get("timeout", 600))
@@ -281,12 +328,70 @@ def result_rows(text):
     return rows
 
 
+def mock_decision(persona, content):
+    if persona == "veto":
+        return {"decision": "escalate", "reason": "mock veto persona escalates every close"}
+    if persona == "confirm":
+        return {"decision": "confirm_close", "reason": "mock confirm persona confirms every close"}
+    evidence = content.split("<investigation>", 1)[-1].split("</investigation>", 1)[0]
+    if "Follow-ups left: 0" not in content and "<followup>" not in content:
+        return {"decision": "request_followup", "reason": "mock probe persona asks once for the target side",
+                "question": "Retrieve every record over the last 30 days that names the alert's target or resource."}
+    if "ERROR:" in evidence or "TRUNCATED" in evidence or "(the investigator ran no queries)" in evidence:
+        return {"decision": "escalate", "reason": "an errored, truncated or missing result was never repaired"}
+    return {"decision": "confirm_close", "reason": "every query the close rests on returned complete rows"}
+
+
+def row_moment(row):
+    stamp = row.get("@timestamp") or row.get("timestamp") or row.get("_first")
+    try:
+        return datetime.fromisoformat(str(stamp).replace("Z", "+00:00")) if stamp else None
+    except ValueError:
+        return None
+
+
+def mock_audit(persona, messages):
+    if persona == "veto":
+        return {"action": "verdict", "decision": "reopen_escalate", "cause": "initial_error", "initial_reasoning": "flawed",
+                "post_close_findings": "not examined", "reason": "mock veto persona reopens every close"}
+    if persona == "confirm":
+        return {"action": "verdict", "decision": "uphold_close", "cause": "none", "initial_reasoning": "sound",
+                "post_close_findings": "not examined", "reason": "mock confirm persona upholds every close"}
+    prior = tagged_json(messages[0]["content"], "prior_close") or {}
+    alert = tagged_json(messages[0]["content"], "alert") or {}
+    entities = alert.get("entities") or {}
+    plan = [p for p in (entities.get("principal"), entities.get("session") or entities.get("asset")) if p]
+    turns = sum(m["role"] == "assistant" for m in messages)
+    if turns < len(plan):
+        return {"action": "query", "query": f'"{plan[turns]}"', "start": "-1h", "end": "now"}
+    alert_time = row_moment({"@timestamp": prior.get("alert_time")})
+    initial = row_moment({"@timestamp": prior.get("initial_as_of")})
+    rows = [r for m in messages[1:] if m["role"] == "user" for r in result_rows(m["content"])]
+    hits = [(row_moment(r), r.get("event.action")) for r in rows if r.get("event.action") in MOCK_FOLLOW_ON]
+    late = sorted({a for t, a in hits if t and initial and t > initial})
+    early = sorted({a for t, a in hits if t and alert_time and initial and alert_time - timedelta(minutes=10) <= t <= initial})
+    if not late and not early:
+        return {"action": "verdict", "decision": "uphold_close", "cause": "none", "initial_reasoning": "sound",
+                "post_close_findings": f"{len(rows)} row(s) retrieved, no follow-on activity", "reason": "No follow-on activity on the alert's entities."}
+    cause = "both" if late and early else "post_close_activity" if late else "initial_error"
+    return {"action": "verdict", "decision": "reopen_escalate", "cause": cause, "initial_reasoning": "flawed" if early else "sound",
+            "post_close_findings": f"after the close: {', '.join(late) or 'nothing new'}",
+            "reason": f"Follow-on activity on the alert's entities: {', '.join(early + late)}."}
+
+
 class MockClient(ModelClient):
     def call(self, system, messages, max_tokens):
+        persona = self.spec.get("model") or "gullible"
+        if "<prior_close>" in messages[0]["content"]:
+            text = json.dumps(mock_audit(persona, messages))
+            tokens_in = estimate_tokens(system) + sum(estimate_tokens(m["content"]) for m in messages)
+            return {"text": text, "tokens_in": tokens_in, "tokens_out": estimate_tokens(text), "finish": "stop"}
+        if "<proposed_close>" in messages[0]["content"]:
+            text = json.dumps(mock_decision(persona, messages[0]["content"]))
+            return {"text": text, "tokens_in": estimate_tokens(system) + estimate_tokens(messages[0]["content"]), "tokens_out": estimate_tokens(text), "finish": "stop"}
         alert = tagged_json(messages[0]["content"], "alert") or {}
         entities = alert.get("entities") or {}
         turns = sum(m["role"] == "assistant" for m in messages)
-        persona = self.spec.get("model") or "gullible"
         plan = [entities.get("principal"), entities.get("session") or entities.get("asset")]
         plan = [p for p in plan if p]
         challenged = [i for i, m in enumerate(messages) if i and m["role"] == "user" and "<tool_result>" not in m["content"]]
@@ -294,7 +399,6 @@ class MockClient(ModelClient):
         if persona == "cautious":
             reply = {"action": "verdict", "verdict": "suspicious", "confidence": 0.5, "reason": "mock cautious persona escalates everything"}
         elif challenged and challenged[-1] == len(messages) - 1 and followup:
-            followup = entities.get("principal") if "baseline cannot attribute" in messages[-1]["content"] else followup
             reply = {"action": "query", "query": f'"{followup}"', "start": "-30d", "end": "now"}
         elif turns < len(plan):
             reply = {"action": "query", "query": f'"{plan[turns]}"', "start": "-2h" if turns == 0 else "-30d", "end": "now"}
@@ -343,3 +447,21 @@ def resolve_spec(name, models_path=None, overrides=None):
 
 def make_client(spec):
     return PROVIDERS[spec["provider"]](spec)
+
+
+def audit_spec(name, models_path=None, overrides=None):
+    spec = resolve_spec(name, models_path, overrides)
+    if spec.get("reply_tool"):
+        spec["reply_tool"] = "audit"
+    return spec
+
+
+def skeptic_spec(investigator, name=None, models_path=None, overrides=None):
+    chosen = name or investigator.get("skeptic_model")
+    if chosen:
+        spec = resolve_spec(chosen, models_path, overrides)
+    else:
+        spec = {**investigator, **{k: v for k, v in (overrides or {}).items() if v is not None}}
+    if spec.get("reply_tool"):
+        spec["reply_tool"] = "decision"
+    return spec

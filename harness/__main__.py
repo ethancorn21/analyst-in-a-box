@@ -6,12 +6,15 @@ import sys
 from collections import Counter
 from datetime import datetime, timezone
 
-from . import scorer
+from . import audit, scorer
 from .adapter import AdapterError, load_adapter
 from .clock import iso, parse_time
-from .gate import GateConfigError, config_hash, evaluate, leaf_values, load_config
-from .models import BackendError, make_client, resolve_spec
-from .runner import as_of_for, load_alerts, read_jsonl, replay, select_split, strip_leaks
+from .integrity import IntegrityConfigError, integrity_config
+from .models import BackendError, audit_spec, make_client, resolve_spec, skeptic_spec
+from .policy import PolicyConfigError, evaluate as evaluate_policy, ignored_keys, leaf_values, load_policy, policy_hash
+from .runner import as_of_for, load_alerts, read_jsonl, replay, select_split, sha256_text, strip_leaks
+from .skeptic import Skeptic, build_system as skeptic_system
+from .verify import MODES, Verifier
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -22,7 +25,9 @@ def first_existing(*names):
 
 
 DEFAULT_PROMPT = os.path.join(ROOT, "prompts", "universal-analyst.md")
-DEFAULT_GATE = first_existing("config/gate.local.yaml", "config/gate.yaml")
+DEFAULT_SKEPTIC_PROMPT = os.path.join(ROOT, "prompts", "skeptic-verifier.md")
+DEFAULT_AUDIT_PROMPT = os.path.join(ROOT, "prompts", "delayed-audit.md")
+DEFAULT_POLICY = first_existing("config/policy.local.yaml", "config/policy.yaml")
 DEFAULT_MODELS = first_existing("config/models.local.json", "config/models.json")
 DEFAULT_CONTRACT = os.path.join(ROOT, "config", "adapter_contract.md")
 
@@ -73,6 +78,11 @@ def cmd_replay(args):
     alerts, stripped = load_alerts(args.alerts, args.strip_field)
     if stripped:
         print(f"anti-leakage: stripped {sum(stripped.values())} field(s) from alerts: {', '.join(f'{k} x{v}' for k, v in sorted(stripped.items()))}", file=sys.stderr)
+    if args.verify is None:
+        args.verify = "policy" if args.policy else "autonomous"
+    if args.audit_rate is not None:
+        audit.sample_size(args.audit_rate, 0)
+        audit.parse_duration(args.audit_delay)
     alerts = select_split(alerts, args.split, args.holdout_frac, args.salt)
     if args.ids:
         wanted = set(args.ids.split(","))
@@ -81,11 +91,9 @@ def cmd_replay(args):
         alerts = alerts[: args.limit]
     if not alerts:
         raise UsageError("no alerts selected")
-    gate_config = load_config(args.gate)
-    if not gate_config["org_domains"]:
-        print(f"WARNING: {args.gate} has no org_domains; the external_or_lookalike_destination check cannot run. Fill it in (AGENTS.md step 1).", file=sys.stderr)
     spec = resolve_spec(args.model, args.models, {"base_url": args.base_url, "max_tokens": args.max_tokens})
     client = make_client(spec)
+    verifier, extra = build_verifier(args, spec)
     adapter = load_adapter(args.adapter, options_from(args.adapter_opt))
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir = args.out or os.path.join("runs", f"{stamp}-{slug(spec['name'])}-{args.split}")
@@ -93,20 +101,106 @@ def cmd_replay(args):
         raise UsageError(f"{out_dir} already has a run; pass --force or another --out")
 
     def progress(case, done, total):
-        gate = case["gate"]
-        mark = f" gate:{','.join(r['check'] for r in gate['gate_reasons'])}" if gate["vetoed"] else ""
-        print(f"[{done}/{total}] {case['alert_id']} {case['module']}: model={case['model_verdict']} -> {case['outcome']}{mark}"
+        state = case["verification"]
+        rounds = "".join(f" skeptic:{r['decision']}" for r in state["skeptic"])
+        mark = f" veto:{state['veto_by']}" if state["vetoed"] else ""
+        print(f"[{done}/{total}] {case['alert_id']} {case['module']}: model={case['model_verdict']}{rounds} -> {case['outcome']}{mark}"
               f"{' (' + case['error_kind'] + ')' if case['error_kind'] else ''}", file=sys.stderr)
 
     meta_extra = {"alerts_path": os.path.abspath(args.alerts), "truth_path": os.path.abspath(args.truth) if args.truth else None,
                   "adapter_spec": args.adapter, "split": args.split, "holdout_frac": args.holdout_frac, "salt": args.salt,
-                  "stripped_fields": stripped, "gate_path": args.gate, "command": " ".join(sys.argv)}
-    cases, meta = replay(alerts, adapter, client, args.prompt, args.contract, gate_config, out_dir, args.max_turns,
-                         args.window, args.workers, args.max_tokens, meta_extra, progress, args.gate_retries)
+                  "stripped_fields": stripped, "command": " ".join(sys.argv), **extra}
+    cases, meta = replay(alerts, adapter, client, args.prompt, args.contract, verifier, out_dir, args.max_turns,
+                         args.window, args.workers, args.max_tokens, meta_extra, progress)
     print(f"run written to {out_dir}")
-    if not args.truth:
-        return 0
-    return emit_score(out_dir, cases, scorer.load_truth(args.truth), args)
+    code = emit_score(out_dir, cases, scorer.load_truth(args.truth), args) if args.truth else 0
+    if args.audit_rate is None:
+        return code
+    audit_dir = os.path.join(out_dir, "audit")
+    print(f"\ndelayed re-audit of {out_dir} into {audit_dir}", file=sys.stderr)
+    records, audit_meta = run_audit(out_dir, cases, meta, adapter, args.audit_model or args.model, args.models, args.audit_prompt,
+                                    args.contract, audit_dir, args.audit_rate, args.audit_delay, args.audit_max_turns, args.audit_seed,
+                                    args.audit_exclude_actions, args.audit_exclude_field, args.workers, args.audit_max_tokens)
+    emit_audit(audit_dir, cases, records, audit_meta, scorer.load_truth(args.truth) if args.truth else None)
+    return code
+
+
+def split_list(text):
+    return [part.strip() for part in (text or "").split(",") if part.strip()]
+
+
+def audit_progress(record, done, total):
+    extra = f" cause={record['cause']}" if record["outcome"] == "reopened" else ""
+    print(f"[audit {done}/{total}] {record['alert_id']} {record.get('module')}: {record['outcome']}{extra}"
+          f"{' (' + record['error_kind'] + ')' if record.get('error_kind') else ''}", file=sys.stderr)
+
+
+def run_audit(run_dir, cases, meta, adapter, model, models, prompt, contract, out_dir, rate, delay, max_turns, seed,
+              exclude_actions, exclude_field, workers, max_tokens):
+    spec = audit_spec(model, models, {"max_tokens": max_tokens})
+    client = make_client(spec)
+    extra = {"command": " ".join(sys.argv), "adapter_spec": meta.get("adapter_spec")}
+    return audit.audit_run(run_dir, cases, meta, adapter, client, prompt, contract, out_dir, rate, delay, max_turns, seed,
+                           split_list(exclude_actions), exclude_field, workers, max_tokens, extra, audit_progress)
+
+
+def emit_audit(audit_dir, cases, records, meta, truth, write=True, fmt="text"):
+    summary = scorer.audit_score(cases, records, truth, meta)
+    if write:
+        with open(os.path.join(audit_dir, "audit_summary.json"), "w", encoding="utf-8") as handle:
+            json.dump(summary, handle, indent=1)
+    print(json.dumps(summary, indent=1) if fmt == "json" else scorer.audit_report(summary))
+    return summary
+
+
+def cmd_audit(args):
+    for path in (cwd for cwd in (os.getcwd(), ROOT) if cwd not in sys.path):
+        sys.path.insert(0, path)
+    cases, meta = scorer.load_run(args.run_dir)
+    contract = args.contract or (meta.get("contract") or {}).get("path") or DEFAULT_CONTRACT
+    if not os.path.exists(contract):
+        raise UsageError(f"{contract} does not exist: pass --contract")
+    adapter_spec = args.adapter or meta.get("adapter_spec")
+    if not adapter_spec:
+        raise UsageError(f"{args.run_dir}: run_meta.json names no adapter; pass --adapter")
+    adapter = load_adapter(adapter_spec, options_from(args.adapter_opt))
+    out_dir = args.out or os.path.join(args.run_dir, "audit")
+    if os.path.exists(os.path.join(out_dir, "audit_cases.jsonl")) and not args.force:
+        raise UsageError(f"{out_dir} already has an audit; pass --force or another --out")
+    model = args.model or (meta.get("model") or {}).get("name")
+    if not model:
+        raise UsageError("pass --model for the auditor (ideally a different, stronger model family than triage)")
+    records, audit_meta = run_audit(args.run_dir, cases, meta, adapter, model, args.models, args.prompt, contract, out_dir,
+                                    args.sample_rate, args.delay, args.max_turns, args.seed, args.exclude_actions,
+                                    args.exclude_field, args.workers, args.max_tokens)
+    print(f"audit written to {out_dir}")
+    truth_path = args.truth or meta.get("truth_path")
+    truth = scorer.load_truth(truth_path) if truth_path and os.path.exists(truth_path) else None
+    emit_audit(out_dir, cases, records, audit_meta, truth, fmt="json" if args.json else "text")
+    return 0
+
+
+def build_verifier(args, spec):
+    integrity = integrity_config(args.min_successful_queries)
+    policy_path = args.policy or (DEFAULT_POLICY if args.verify == "policy" else None)
+    if policy_path and args.verify == "autonomous":
+        raise UsageError("--policy with --verify autonomous: autonomous mode applies no policy; drop --verify or pass --verify policy or skeptic")
+    policy = load_policy(policy_path) if policy_path else None
+    for key in ignored_keys(policy_path):
+        print(f"note: {policy_path}: ignoring legacy gate key {key!r}", file=sys.stderr)
+    extra = {"policy_path": policy_path}
+    skeptic = None
+    if args.verify == "skeptic":
+        chosen = skeptic_spec(spec, args.skeptic_model, args.models, {"max_tokens": args.skeptic_max_tokens})
+        with open(args.skeptic_prompt, encoding="utf-8") as handle:
+            prompt = handle.read()
+        with open(args.contract, encoding="utf-8") as handle:
+            contract = handle.read()
+        system = skeptic_system(prompt, contract)
+        skeptic = Skeptic(make_client(chosen), system, args.skeptic_max_tokens)
+        extra["skeptic_prompt"] = {"path": args.skeptic_prompt, "sha256": sha256_text(prompt)}
+        extra["skeptic_system_sha256"] = sha256_text(system)
+    return Verifier(args.verify, integrity, policy, skeptic, args.max_followups), extra
 
 
 def emit_score(run_dir, cases, truth, args, write=True):
@@ -130,8 +224,29 @@ def truth_for(run_dir, meta, override):
 
 
 def cmd_score(args):
+    if audit.is_audit_dir(args.run_dir) and not os.path.exists(os.path.join(args.run_dir, "cases.jsonl")):
+        return score_audit_dir(args.run_dir, args)
     cases, meta = scorer.load_run(args.run_dir)
-    return emit_score(args.run_dir, cases, truth_for(args.run_dir, meta, args.truth), args, write=not args.no_write)
+    truth = truth_for(args.run_dir, meta, args.truth)
+    code = emit_score(args.run_dir, cases, truth, args, write=not args.no_write)
+    if args.audit:
+        records, audit_meta = audit.load_audit(args.audit)
+        print()
+        emit_audit(args.audit, cases, records, audit_meta, truth, write=not args.no_write, fmt=output_format(args))
+    return code
+
+
+def score_audit_dir(audit_dir, args):
+    records, meta = audit.load_audit(audit_dir)
+    cases = None
+    triage = meta.get("triage_run")
+    if triage and os.path.exists(os.path.join(triage, "cases.jsonl")):
+        cases, triage_meta = scorer.load_run(triage)
+        meta.setdefault("truth_path", triage_meta.get("truth_path"))
+    truth_path = args.truth or meta.get("truth_path")
+    truth = scorer.load_truth(truth_path) if truth_path and os.path.exists(truth_path) else None
+    emit_audit(audit_dir, cases, records, meta, truth, write=not args.no_write, fmt=output_format(args))
+    return 0
 
 
 def cmd_compare(args):
@@ -150,17 +265,29 @@ def cmd_compare(args):
     if fmt in ("json", "csv"):
         return code
     print()
-    rows = [{"_label": s["_label"], "model": (m.get("model") or {}).get("name", "?"), "prompt": (m.get("prompt") or {}).get("sha256", "?")[:10],
-             "contract": (m.get("contract") or {}).get("sha256", "?")[:10], "gate": (m.get("gate") or {}).get("config_hash", "?"),
-             "split": m.get("split", "?"), "alerts": os.path.basename(m.get("alerts_path") or "?")} for s, m in zip(summaries, metas)]
-    print(scorer.table(rows, [(k, (lambda k: lambda r: r[k])(k)) for k in ("_label", "model", "prompt", "contract", "gate", "split", "alerts")]))
-    for key in ("prompt", "contract", "gate", "split", "alerts"):
+    rows = [{"_label": s["_label"], "model": (m.get("model") or {}).get("name", "?"), "verify": verify_label(m),
+             "prompt": (m.get("prompt") or {}).get("sha256", "?")[:10], "contract": (m.get("contract") or {}).get("sha256", "?")[:10],
+             "split": m.get("split", "?"), "alerts": os.path.basename(os.path.dirname(m.get("alerts_path") or "?"))} for s, m in zip(summaries, metas)]
+    print(scorer.table(rows, [(k, (lambda k: lambda r: r[k])(k)) for k in ("_label", "model", "verify", "prompt", "contract", "split", "alerts")]))
+    for key in ("prompt", "contract", "verify", "split", "alerts"):
         if len({r[key] for r in rows}) > 1:
             print(f"note: runs differ in {key}")
     if len({tuple(sorted(s["missed_ids"] + s["needless_ids"])) for s in summaries}) > 1:
         for summary in summaries:
             print(f"{summary['_label']}: missed {summary['missed_ids'] or '-'}; needless {summary['needless_ids'] or '-'}")
     return code
+
+
+def verify_label(meta):
+    state = meta.get("verification")
+    if not state:
+        return f"legacy gate {(meta.get('gate') or {}).get('config_hash', '?')}" if meta.get("gate") else "?"
+    label = state.get("mode", "?")
+    if state.get("skeptic_model"):
+        label += f" ({state['skeptic_model'].get('name', '?')})"
+    if state.get("policy"):
+        label += f" policy {state['policy']['hash']}"
+    return label
 
 
 def cmd_show(args):
@@ -196,76 +323,69 @@ def cmd_show(args):
                 print(f"rows: {len(q.get('rows') or [])}{' ' + ','.join(flags) if flags else ''}{extra}")
                 for row in (q.get("rows") or [])[: None if args.full else 5]:
                     print(f"  {json.dumps(row, default=str)[:300 if not args.full else None]}")
-    print(f"\nmodel verdict: {case['model_verdict']} ({case.get('confidence')}): {case.get('model_reason')}")
+    print()
+    for number, proposal in enumerate(case.get("proposals") or (), 1):
+        print(f"proposal {number} after {proposal['after_queries']} queries: {proposal['verdict']} ({proposal.get('confidence')}): {proposal.get('reason')}")
+    print(f"model verdict: {case['model_verdict']} ({case.get('confidence')}): {case.get('model_reason')}")
     if case.get("error"):
         print(f"error ({case.get('error_kind')}): {case['error']}")
-    gate = case["gate"]
-    for found in case.get("reviews") or ():
-        print(f"review {found['kind']} (proposed {found['verdict']} after {found['after_queries']} queries): {found['detail']}")
-    for reason in gate.get("gate_reasons", []):
-        print(f"GATE VETO {reason['check']}: {reason['detail']}")
-    for warning in gate.get("gate_warnings", []):
-        print(f"gate warning {warning['check']}: {warning['detail']}")
-    for note in gate.get("notes", []):
-        print(f"gate note: {note}")
+    state = case.get("verification") or {}
+    if state.get("integrity") and not state["integrity"]["passed"]:
+        print(f"INTEGRITY: {state['integrity']['reason']}")
+    for reason in (state.get("policy") or {}).get("reasons") or ():
+        print(f"POLICY: {reason}")
+    for number, verdict in enumerate(state.get("skeptic") or (), 1):
+        error = f" [error: {verdict['error']}]" if verdict.get("error") else ""
+        question = f" question: {verdict['question']}" if verdict.get("decision") == "request_followup" else ""
+        print(f"skeptic {number} ({verdict.get('seconds')} s): {verdict['decision']}{error}: {verdict.get('reason')}{question}")
+    if state.get("vetoed"):
+        print(f"VETO by {state['veto_by']}: {state['veto_reason']}")
+    for reason in (case.get("gate") or {}).get("gate_reasons", []):
+        print(f"LEGACY GATE VETO {reason['check']}: {reason['detail']}")
     print(f"outcome: {case['outcome']} (final verdict {case['final_verdict']})")
     return 0
 
 
-def cmd_check_gate(args):
+def cmd_check_policy(args):
     cases, meta = scorer.load_run(args.run_dir)
-    config = load_config(args.gate)
-    regated = []
+    config = load_policy(args.policy)
+    replayed = []
     for case in cases:
         if "alert" not in case:
             raise UsageError(f"{args.run_dir}: cases lack the alert record; re-run replay with this harness version")
         new = dict(case)
-        gate = evaluate(case["alert"], case["model_verdict"] or "unknown", case.get("model_reason") or "", case["queries"], config, case["alert_time"], case["as_of"],
-                        case.get("reviews") or ())
-        new["gate"] = gate
-        if case["model_verdict"] == "false_positive" and not gate["vetoed"]:
-            new.update(final_verdict="false_positive", outcome="closed")
-        else:
-            new.update(final_verdict="unknown" if gate["vetoed"] else (case["model_verdict"] or "unknown"), outcome="escalated")
-        regated.append(new)
+        if case["outcome"] == "closed":
+            proposal = {"verdict": "false_positive", "confidence": case.get("confidence"), "reason": case.get("model_reason")}
+            result = evaluate_policy(case["alert"], proposal, config)
+            if not result["passed"]:
+                state = {**(case.get("verification") or {}), "policy": result, "vetoed": True, "veto_by": "policy", "veto_reason": "; ".join(result["reasons"])}
+                new.update(verification=state, final_verdict="unknown", outcome="escalated")
+        replayed.append(new)
     truth = truth_for(args.run_dir, meta, args.truth)
-    none = scorer.score(scorer.ungated(cases), truth, args.w_miss, args.human_minutes)
+    none = scorer.score(scorer.unverified(cases), truth, args.w_miss, args.human_minutes)
     before = scorer.score(cases, truth, args.w_miss, args.human_minutes)
-    after = scorer.score(regated, truth, args.w_miss, args.human_minutes)
-    none["_label"] = "no gate (model verdict only)"
-    before["_label"] = f"recorded (gate {(meta.get('gate') or {}).get('config_hash', '?')})"
-    after["_label"] = f"replayed {os.path.basename(args.gate)} ({config_hash(config)})"
+    after = scorer.score(replayed, truth, args.w_miss, args.human_minutes)
+    none["_label"] = "investigator alone"
+    before["_label"] = f"recorded ({verify_label(meta)})"
+    after["_label"] = f"recorded + {os.path.basename(args.policy)} ({policy_hash(config)})"
     fmt = output_format(args)
     if fmt in ("json", "csv", "markdown"):
         print(scorer.render([none, before, after], fmt, compare=True))
-        if fmt == "markdown":
-            print("\n" + scorer.check_table(after, scorer.markdown_table))
-        return finish_check_gate(args, regated, meta, config, after)
-    print(scorer.kpi_table([none, before, after]))
-    print()
-    print(scorer.detail_table([none, before, after]))
-    print()
-    print(scorer.lift_line(after))
-    changed = [(old, new) for old, new in zip(cases, regated) if old["outcome"] != new["outcome"] or old["gate"].get("gate_reasons") != new["gate"].get("gate_reasons")]
-    for old, new in changed:
-        label = truth[str(new["alert_id"])]["label"]
-        reasons = ", ".join(r["check"] for r in new["gate"]["gate_reasons"]) or "none"
-        print(f"  {new['alert_id']} ({label}): {old['outcome']} -> {new['outcome']}; gate now: {reasons}")
-    if after["gate_by_check"]:
-        print("\nper check on the replayed config:")
-        print(scorer.check_table(after))
-    return finish_check_gate(args, regated, meta, config, after)
-
-
-def finish_check_gate(args, regated, meta, config, after):
+    else:
+        print(scorer.kpi_table([none, before, after]))
+        print()
+        print(scorer.detail_table([none, before, after]))
+        for old, new in zip(cases, replayed):
+            if old["outcome"] != new["outcome"]:
+                print(f"  {new['alert_id']} ({truth[str(new['alert_id'])]['label']}): closed -> escalated; {new['verification']['veto_reason']}")
     if args.write:
         os.makedirs(args.write, exist_ok=True)
         with open(os.path.join(args.write, "cases.jsonl"), "w", encoding="utf-8") as handle:
-            for case in regated:
+            for case in replayed:
                 handle.write(json.dumps(case, default=str) + "\n")
         with open(os.path.join(args.write, "run_meta.json"), "w", encoding="utf-8") as handle:
-            json.dump({**meta, "regated_from": args.run_dir, "gate": {"config_hash": config_hash(config), "config": config}, "gate_path": args.gate}, handle, indent=1, default=str)
-        print(f"re-gated run written to {args.write}")
+            json.dump({**meta, "policy_replayed_from": args.run_dir, "policy_path": args.policy, "policy": {"hash": policy_hash(config), "config": config}}, handle, indent=1, default=str)
+        print(f"policy-replayed run written to {args.write}")
     breaches = scorer.thresholds(after, **threshold_args(args))
     for breach in breaches:
         print(f"THRESHOLD BREACH: {breach}", file=sys.stderr)
@@ -285,7 +405,7 @@ def cmd_validate(args):
         return 1
     missing_entities = [a["alert_id"] for a in alerts if not a.get("entities")]
     if missing_entities:
-        problems.append(f"{len(missing_entities)} alert(s) have no entities map; the gate cannot scope evidence to them: {missing_entities[:5]}")
+        problems.append(f"{len(missing_entities)} alert(s) have no entities map; the investigator has nothing to pivot on: {missing_entities[:5]}")
     truth = scorer.load_truth(args.truth) if args.truth else {}
     if truth:
         ids = {str(a["alert_id"]) for a in alerts}
@@ -351,13 +471,20 @@ def build_parser():
     p.add_argument("--adapter-opt", action="append", help="key=value passed to the adapter constructor (repeatable)")
     p.add_argument("--contract", default=DEFAULT_CONTRACT, help="default config/adapter_contract.md")
     p.add_argument("--prompt", default=DEFAULT_PROMPT)
-    p.add_argument("--gate", default=DEFAULT_GATE)
+    p.add_argument("--verify", choices=MODES, default=None,
+                   help="autonomous (default): trust the investigator, integrity check only; pair it with the delayed audit (--audit-rate or the audit command). "
+                        "policy: integrity plus --policy guardrails (the default when --policy is given); skeptic: an inline verifier agent must confirm every close")
+    p.add_argument("--skeptic-model", help="profile or provider:model for the verifier; default the profile's skeptic_model, else --model")
+    p.add_argument("--skeptic-prompt", default=DEFAULT_SKEPTIC_PROMPT)
+    p.add_argument("--skeptic-max-tokens", type=int)
+    p.add_argument("--max-followups", type=int, default=1, help="verifier follow-up questions per alert (each adds up to 3 investigator replies)")
+    p.add_argument("--policy", help="org guardrails YAML (config/policy.yaml); used by --verify policy, optional with skeptic")
+    p.add_argument("--min-successful-queries", type=int, help="integrity: successful queries a close needs (default 1)")
     p.add_argument("--model", default="mock", help="profile in --models, or provider:model (openai, anthropic, bedrock, mock)")
     p.add_argument("--models", default=DEFAULT_MODELS)
     p.add_argument("--base-url")
     p.add_argument("--max-tokens", type=int)
-    p.add_argument("--max-turns", type=int, default=8)
-    p.add_argument("--gate-retries", type=int, default=1, help="evidence reviews per alert; 0 disables them")
+    p.add_argument("--max-turns", type=int, default=24, help="anti-loop ceiling on agent replies including verdict (default 24)")
     p.add_argument("--window", default="90m", help="as_of = alert time + window")
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--split", choices=("all", "dev", "holdout"), default="all")
@@ -369,8 +496,39 @@ def build_parser():
     p.add_argument("--out")
     p.add_argument("--force", action="store_true")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--audit-rate", type=float, help="after the replay, retroactively audit this random fraction of closed alerts (e.g. 0.20); off by default")
+    p.add_argument("--audit-delay", default=audit.DEFAULT_DELAY, help="audit clock = alert time + this (default 6h)")
+    p.add_argument("--audit-model", help="auditor profile; default --model. Use a different, stronger model family in production")
+    p.add_argument("--audit-max-turns", type=int, default=audit.DEFAULT_TURNS)
+    p.add_argument("--audit-max-tokens", type=int)
+    p.add_argument("--audit-seed", default=audit.DEFAULT_SEED)
+    p.add_argument("--audit-prompt", default=DEFAULT_AUDIT_PROMPT)
+    p.add_argument("--audit-exclude-actions", help="comma-separated actions hidden from the auditor after the initial close (benchmark IR records)")
+    p.add_argument("--audit-exclude-field", default=audit.DEFAULT_EXCLUDE_FIELD)
     scoring(p)
     p.set_defaults(func=cmd_replay)
+
+    p = sub.add_parser("audit", help="delayed deep re-audit of a sample of a run's closed alerts on a later clock")
+    p.add_argument("run_dir")
+    p.add_argument("--adapter", help="default: the adapter the run used")
+    p.add_argument("--adapter-opt", action="append")
+    p.add_argument("--contract", help="default: the contract the run used")
+    p.add_argument("--prompt", default=DEFAULT_AUDIT_PROMPT)
+    p.add_argument("--model", help="auditor profile; default the triage model. Use a different, stronger model family in production")
+    p.add_argument("--models", default=DEFAULT_MODELS)
+    p.add_argument("--max-tokens", type=int)
+    p.add_argument("--sample-rate", type=float, default=audit.DEFAULT_RATE, help="random fraction of closed alerts to audit (default 0.20; 1.0 audits all)")
+    p.add_argument("--delay", default=audit.DEFAULT_DELAY, help="audit clock = alert time + delay (default 6h)")
+    p.add_argument("--max-turns", type=int, default=audit.DEFAULT_TURNS)
+    p.add_argument("--seed", default=audit.DEFAULT_SEED, help="sampling seed: same seed, same sample")
+    p.add_argument("--exclude-actions", help="comma-separated action values hidden after the initial close clock (benchmark IR records)")
+    p.add_argument("--exclude-field", default=audit.DEFAULT_EXCLUDE_FIELD)
+    p.add_argument("--workers", type=int, default=1)
+    p.add_argument("--truth")
+    p.add_argument("--out", help="default <run_dir>/audit")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_audit)
 
     p = sub.add_parser("score", help="KPIs for a run")
     p.add_argument("run_dir")
@@ -378,6 +536,7 @@ def build_parser():
     p.add_argument("--json", action="store_true")
     p.add_argument("--format", choices=scorer.FORMATS, default="text")
     p.add_argument("--no-write", action="store_true")
+    p.add_argument("--audit", help="an audit directory to score with the run (or pass the audit directory as run_dir)")
     scoring(p)
     p.set_defaults(func=cmd_score)
 
@@ -395,14 +554,14 @@ def build_parser():
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_show)
 
-    p = sub.add_parser("check-gate", help="replay a gate config offline on a recorded run")
+    p = sub.add_parser("check-policy", help="replay org guardrails offline on a recorded run")
     p.add_argument("run_dir")
-    p.add_argument("--gate", default=DEFAULT_GATE)
+    p.add_argument("--policy", default=DEFAULT_POLICY)
     p.add_argument("--truth")
-    p.add_argument("--write", help="write the re-gated run to this directory")
+    p.add_argument("--write", help="write the policy-replayed run to this directory")
     p.add_argument("--format", choices=scorer.FORMATS, default="text")
     scoring(p)
-    p.set_defaults(func=cmd_check_gate)
+    p.set_defaults(func=cmd_check_policy)
 
     p = sub.add_parser("validate", help="check an export for leakage and coverage before replaying")
     p.add_argument("--alerts", required=True)
@@ -422,7 +581,7 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (UsageError, AdapterError, BackendError, GateConfigError, ValueError, OSError) as error:
+    except (UsageError, AdapterError, BackendError, PolicyConfigError, IntegrityConfigError, audit.AuditError, ValueError, OSError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
 

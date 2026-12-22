@@ -10,8 +10,9 @@ from datetime import datetime, timezone
 
 from . import __version__
 from .clock import TimeSpecError, iso, parse_duration, parse_time, resolve
-from .gate import config_hash, evaluate, review
+from .frame import RESULT_CHARS, render, unframe
 from .models import BackendError, parse_reply, public_spec
+from .verify import Verifier, fresh_state
 
 VERDICTS = ("false_positive", "suspicious", "unknown")
 ALIASES = {
@@ -31,17 +32,10 @@ NESTED_LEAK_KEYS = {
     "close_reason", "closure_reason", "analyst_notes", "assigned_to", "assignee", "truth", "is_true_positive", "true_positive",
     "false_positive", "case_status", "incident_status", "classification", "determination", "comments",
 }
-RESULT_CHARS = 8000
-REVIEW_REPLIES = 3
-FRAME_TAG = re.compile(r"<(?=/?(?:tool_result|alert)\b)", re.I)
-REVIEW_MESSAGES = {
-    "evidence_gap": "Your close is not accepted yet. A deterministic evidence check found a gap in what you retrieved: {detail}.\n"
-                    "Retrieve exactly what is missing (an event or a record whole, without groupBy or select; a baseline may be grouped), then decide again from what it shows. "
-                    "If it does not exist, or it is weak, do not close.",
-    "target_side_unsearched": "Before this is final, one lookup is missing: {detail}. Records and admin actions are often logged under the person who did the work.\n"
-                              "Run that one query over the last 30 days without groupBy or select, so any record comes back whole, then give your verdict again from all the evidence. "
-                              "This is a completeness check, not a hint about the answer.",
-}
+FOLLOWUP_REPLIES = 3
+FOLLOWUP = ("A verifier reviewed your proposed close and needs one answer before it can be accepted: {question}\n"
+            "Answer it with one or two queries, then give your verdict again from all the evidence. "
+            "This is a completeness check, not a hint about the answer.")
 SHORTER = "Your last reply was cut off before it was complete. Keep the reasoning short and reply now with one JSON object."
 PROTOCOL = """# Reply protocol
 Reply with exactly one JSON object and nothing else, one per turn.
@@ -152,41 +146,12 @@ def build_system(prompt, contract, max_turns):
     return f"{prompt.strip()}\n\n# Adapter contract\n{contract.strip()}\n\n{PROTOCOL.format(max_turns=max_turns)}"
 
 
-def unframe(text):
-    return FRAME_TAG.sub(r"\\u003c", text)
-
-
 def first_message(alert, alert_time, as_of):
     shown = {k: v for k, v in alert.items() if k != "as_of"}
     return (
         f"<alert>\n{unframe(json.dumps(shown, indent=1, default=str))}\n</alert>\n"
         f"Alert time: {iso(alert_time)}. Investigation clock (\"now\", as_of): {iso(as_of)}. Nothing after as_of is visible."
     )
-
-
-def render(result):
-    rows = result["rows"]
-    notes = [f"rows: {len(rows)}"]
-    if result["truncated"]:
-        total = result.get("total_hint")
-        notes.append(f"TRUNCATED: more rows matched{f' (about {total})' if total else ''}; narrow the query or aggregate")
-    if result["aggregated"]:
-        notes.append("aggregate result")
-    if result["clamped"]:
-        notes.append("end clamped to as_of")
-    if result.get("untimed_rows"):
-        notes.append(f"{result['untimed_rows']} row(s) had no readable timestamp")
-    notes.append(f"window {result['window'][0]} .. {result['window'][1]}")
-    lines, used, shown = [", ".join(notes)], 0, 0
-    for row in rows:
-        line = unframe(json.dumps(row, separators=(",", ":"), default=str))
-        if used + len(line) > RESULT_CHARS:
-            lines.append(f"... {len(rows) - shown} more rows not shown (display limit); narrow the query or aggregate")
-            break
-        lines.append(line)
-        used += len(line)
-        shown += 1
-    return "\n".join(lines), shown < len(rows)
 
 
 def run_query(adapter, obj, alert_time, as_of):
@@ -206,34 +171,35 @@ def run_query(adapter, obj, alert_time, as_of):
     return record, text
 
 
-def repairing(before, after):
-    return after["kind"] == "evidence_gap" and (before["kind"] != "evidence_gap" or set(after["checks"]) < set(before["checks"]))
-
-
-def request_review(case, alert, gate_config, gate_retries):
-    done = case["reviews"]
-    if len(done) > gate_retries or gate_retries < 1:
-        return None
-    found = review(alert, case["model_verdict"], case["model_reason"], case["queries"], gate_config, case["alert_time"], case["as_of"], case["reviews"])
-    if not found or len(done) == gate_retries and not repairing(done[-1], found):
-        return None
-    case["reviews"].append({**found, "verdict": case["model_verdict"], "reason": case["model_reason"], "confidence": case["confidence"], "after_queries": len(case["queries"])})
-    case.update(model_verdict=None, model_reason=None, confidence=None)
-    return REVIEW_MESSAGES[found["kind"]].format(detail=found["detail"])
-
-
-def investigate(alert, adapter, client, system, gate_config, max_turns=8, window="90m", max_tokens=None, gate_retries=1):
-    alert_time, as_of = as_of_for(alert, window)
-    messages = [{"role": "user", "content": first_message(alert, alert_time, as_of)}]
-    case = {
+def new_case(alert, alert_time, as_of, mode):
+    return {
         "alert_id": alert["alert_id"], "module": alert.get("module"), "source": alert.get("source"),
         "rule_id": alert.get("rule_id"), "severity": alert.get("severity"),
         "alert_time": iso(alert_time), "as_of": iso(as_of),
-        "model_verdict": None, "model_reason": None, "confidence": None,
+        "model_verdict": None, "model_reason": None, "confidence": None, "proposals": [],
         "turns": [], "queries": [], "tokens_in": 0, "tokens_out": 0, "seconds": 0.0,
+        "verify_seconds": 0.0, "verify_tokens_in": 0, "verify_tokens_out": 0,
         "tool_calls": 0, "tool_errors": 0, "protocol_errors": 0, "error": None, "error_kind": None,
-        "reviews": [], "runaways_recovered": 0, "alert": alert,
+        "runaways_recovered": 0, "verification": fresh_state(mode), "alert": alert,
     }
+
+
+def propose(case, alert, obj, verdict, turn, verifier):
+    proposal = {"verdict": verdict, "confidence": obj.get("confidence"), "reason": str(obj.get("reason", ""))[:1200],
+                "after_queries": len(case["queries"]), "turn": turn}
+    case["proposals"].append(proposal)
+    case.update(model_verdict=verdict, model_reason=proposal["reason"], confidence=proposal["confidence"])
+    if verdict != "false_positive":
+        case["verification"]["decision"] = "escalate"
+        return "escalate", None
+    return verifier.judge(alert, case, proposal)
+
+
+def investigate(alert, adapter, client, system, verifier=None, max_turns=24, window="90m", max_tokens=None):
+    verifier = verifier or Verifier()
+    alert_time, as_of = as_of_for(alert, window)
+    messages = [{"role": "user", "content": first_message(alert, alert_time, as_of)}]
+    case = new_case(alert, alert_time, as_of, verifier.mode)
     turn, limit = -1, max_turns
     while turn + 1 < limit:
         turn += 1
@@ -242,7 +208,7 @@ def investigate(alert, adapter, client, system, gate_config, max_turns=8, window
         except BackendError as error:
             case["seconds"] += error.seconds
             case["tokens_out"] += error.tokens_out
-            if error.kind == "runaway" and gate_retries and not case["runaways_recovered"] and turn < limit - 1:
+            if error.kind == "runaway" and not case["runaways_recovered"] and turn < limit - 1:
                 case["runaways_recovered"] += 1
                 messages[-1] = {"role": "user", "content": f"{messages[-1]['content']}\n{SHORTER}"}
                 continue
@@ -267,12 +233,12 @@ def investigate(alert, adapter, client, system, gate_config, max_turns=8, window
             verdict = norm_verdict(obj.get("verdict"))
             if verdict:
                 entry["verdict"] = verdict
-                case.update(model_verdict=verdict, model_reason=str(obj.get("reason", ""))[:1200], confidence=obj.get("confidence"))
-                feedback = request_review(case, alert, gate_config, gate_retries)
-                if feedback is None:
+                step, question = propose(case, alert, obj, verdict, turn, verifier)
+                if step != "followup":
                     break
-                limit = max(limit, turn + 1 + REVIEW_REPLIES)
-                messages.append({"role": "user", "content": f"{feedback}\n{limit - turn - 1} replies left."})
+                case.update(model_verdict=None, model_reason=None, confidence=None)
+                limit = max(limit, turn + 1 + FOLLOWUP_REPLIES)
+                messages.append({"role": "user", "content": f"{FOLLOWUP.format(question=unframe(question))}\n{limit - turn - 1} replies left."})
                 continue
             entry["problem"] = "bad verdict value"
             case["protocol_errors"] += 1
@@ -290,37 +256,33 @@ def investigate(alert, adapter, client, system, gate_config, max_turns=8, window
         messages.append({"role": "user", "content": f"<tool_result>\n{shown}\n</tool_result>\n{tail}"})
     if case["model_verdict"] is None and not case["error"]:
         case.update(error="no verdict within the turn limit", error_kind="turn_cap")
-    case["seconds"] = round(case["seconds"], 3)
-    return finalize(case, alert, gate_config)
+    return finalize(case)
 
 
-def finalize(case, alert, gate_config):
+def finalize(case):
+    state = case["verification"]
+    case["investigator_seconds"] = round(case["seconds"], 3)
+    case["seconds"] = round(case["seconds"] + case["verify_seconds"], 3)
+    case["verify_seconds"] = round(case["verify_seconds"], 3)
+    case["tokens_in"] += case["verify_tokens_in"]
+    case["tokens_out"] += case["verify_tokens_out"]
     verdict = case["model_verdict"] or "unknown"
-    gate = evaluate(alert, verdict, case.get("model_reason") or "", case["queries"], gate_config, case["alert_time"], case["as_of"], case.get("reviews") or ())
-    case["gate"] = gate
-    if verdict == "false_positive" and not gate["vetoed"]:
+    if verdict == "false_positive" and state["decision"] == "close" and not state["vetoed"]:
         case.update(final_verdict="false_positive", outcome="closed")
     else:
-        case.update(final_verdict="unknown" if gate["vetoed"] else verdict, outcome="escalated")
+        case.update(final_verdict="unknown" if state["vetoed"] else verdict, outcome="escalated")
     return case
 
 
-def safe_investigate(alert, adapter, client, system, gate_config, max_turns, window, max_tokens, gate_retries=1):
+def safe_investigate(alert, adapter, client, system, verifier, max_turns, window, max_tokens):
     try:
-        return investigate(alert, adapter, client, system, gate_config, max_turns, window, max_tokens, gate_retries)
+        return investigate(alert, adapter, client, system, verifier, max_turns, window, max_tokens)
     except Exception as error:
         alert_time, as_of = as_of_for(alert, window)
-        return {
-            "alert_id": alert["alert_id"], "module": alert.get("module"), "source": alert.get("source"),
-            "rule_id": alert.get("rule_id"), "severity": alert.get("severity"),
-            "alert_time": iso(alert_time), "as_of": iso(as_of),
-            "model_verdict": None, "model_reason": None, "confidence": None,
-            "turns": [], "queries": [], "tokens_in": 0, "tokens_out": 0, "seconds": 0.0,
-            "tool_calls": 0, "tool_errors": 0, "protocol_errors": 0, "reviews": [], "runaways_recovered": 0,
-            "error": f"{type(error).__name__}: {error}", "error_kind": "harness_error", "alert": alert,
-            "gate": {"applied": False, "vetoed": False, "decision": "escalate", "gate_reasons": [], "gate_warnings": [], "notes": []},
-            "final_verdict": "unknown", "outcome": "escalated",
-        }
+        case = new_case(alert, alert_time, as_of, verifier.mode)
+        case.update(error=f"{type(error).__name__}: {error}", error_kind="harness_error", investigator_seconds=0.0,
+                    final_verdict="unknown", outcome="escalated")
+        return case
 
 
 def git_commit(path):
@@ -331,8 +293,8 @@ def git_commit(path):
     return out.stdout.strip() or None
 
 
-def replay(alerts, adapter, client, prompt_path, contract_path, gate_config, out_dir, max_turns=8, window="90m",
-           workers=4, max_tokens=None, meta_extra=None, progress=None, gate_retries=1):
+def replay(alerts, adapter, client, prompt_path, contract_path, verifier, out_dir, max_turns=24, window="90m",
+           workers=4, max_tokens=None, meta_extra=None, progress=None):
     with open(prompt_path, encoding="utf-8") as handle:
         prompt = handle.read()
     with open(contract_path, encoding="utf-8") as handle:
@@ -349,15 +311,15 @@ def replay(alerts, adapter, client, prompt_path, contract_path, gate_config, out
         "prompt": {"path": prompt_path, "sha256": sha256_text(prompt)},
         "contract": {"path": contract_path, "sha256": sha256_text(contract)},
         "system_sha256": sha256_text(system),
-        "gate": {"config_hash": config_hash(gate_config), "config": gate_config},
-        "max_turns": max_turns, "gate_retries": gate_retries, "as_of_window": window, "workers": workers,
+        "verification": verifier.describe(),
+        "max_turns": max_turns, "followup_replies": FOLLOWUP_REPLIES, "as_of_window": window, "workers": workers,
         "alerts": len(alerts), "python": platform.python_version(),
     }
     meta.update(meta_extra or {})
     cases = []
     path = os.path.join(out_dir, "cases.jsonl")
     with open(path, "w", encoding="utf-8") as handle, futures.ThreadPoolExecutor(max(1, workers)) as pool:
-        jobs = {pool.submit(safe_investigate, a, adapter, client, system, gate_config, max_turns, window, max_tokens, gate_retries): a for a in alerts}
+        jobs = {pool.submit(safe_investigate, a, adapter, client, system, verifier, max_turns, window, max_tokens): a for a in alerts}
         for job in futures.as_completed(jobs):
             case = job.result()
             cases.append(case)

@@ -687,20 +687,9 @@ Modules not connected here: no DNS, no email gateway.
 - Timestamps are UTC, field @timestamp.
 """
 
-GATE = """version: 1
+POLICY = """version: 1
 org_domains: [{org}]
-org_tenants: [{tenants}]
 allowed_external_domains: [{vendors}]
-fields:
-  event_id: [event.id]
-  timestamp: ['@timestamp']
-  durable_id: [device.id, host.id, workload.id]
-  destination: [share.recipient, oauth.publisher_domain, upload.domain, forward.to, target.tenant]
-  record_type: [event.action]
-  verification: [ticket.verification]
-  requester: [ticket.requester]
-  record_created: [ticket.created, '@timestamp']
-  untrusted_text: ['*']
 """
 
 
@@ -720,9 +709,9 @@ def write_dataset(out_dir, alerts, truths, events):
                 .replace("{vendors}", ", ".join(ALLOWED_VENDORS)).replace("{egress}", ", ".join(ip for ip, _ in CORP_EGRESS)).replace("{runner}", RUNNER[0]))
     with open(os.path.join(out_dir, "adapter_contract.md"), "w", encoding="utf-8") as handle:
         handle.write(contract)
-    gate = GATE.replace("{org}", ORG).replace("{tenants}", ", ".join([ORG_TENANT] + [f"'{a}'" for a in ORG_ACCOUNTS])).replace("{vendors}", ", ".join(ALLOWED_VENDORS))
-    with open(os.path.join(out_dir, "gate.yaml"), "w", encoding="utf-8") as handle:
-        handle.write(gate)
+    policy = POLICY.replace("{org}", ORG).replace("{vendors}", ", ".join(ALLOWED_VENDORS))
+    with open(os.path.join(out_dir, "policy.yaml"), "w", encoding="utf-8") as handle:
+        handle.write(policy)
 
 
 PRESETS = {"multimodule_150": (42, 30), "stress_1000": (1000, 200)}

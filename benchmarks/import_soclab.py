@@ -136,20 +136,9 @@ Modules not connected here: no EDR, no proxy, no cloud control plane.
 - Timestamps are UTC, field @timestamp.
 """
 
-GATE = """version: 1
+POLICY = """version: 1
 org_domains: [{domain}]
-org_tenants: []
 allowed_external_domains: []
-fields:
-  event_id: [event.id]
-  timestamp: ['@timestamp']
-  durable_id: [device.id]
-  destination: [mailbox.forward_to, mailbox.rule.actions]
-  record_type: [event.action]
-  verification: [ticket.identity_verification]
-  requester: [ticket.requester]
-  record_created: ['@timestamp']
-  untrusted_text: ['*']
 """
 
 
@@ -167,8 +156,8 @@ def import_suite(source_dir, out_dir):
     write_jsonl(os.path.join(out_dir, "events.jsonl"), events)
     with open(os.path.join(out_dir, "adapter_contract.md"), "w", encoding="utf-8") as handle:
         handle.write(CONTRACT.replace("{actions}", ", ".join(actions)).replace("{domain}", ORG_DOMAIN).replace("{snapshot}", snapshot))
-    with open(os.path.join(out_dir, "gate.yaml"), "w", encoding="utf-8") as handle:
-        handle.write(GATE.replace("{domain}", ORG_DOMAIN))
+    with open(os.path.join(out_dir, "policy.yaml"), "w", encoding="utf-8") as handle:
+        handle.write(POLICY.replace("{domain}", ORG_DOMAIN))
     return {"alerts": len(alerts), "events": len(events), "malicious": sum(t["label"] == "malicious" for t in truth), "snapshot": snapshot}
 
 

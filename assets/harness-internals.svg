@@ -1,0 +1,167 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 310" width="880" height="310" role="img" aria-label="Inside analyst-harness: Universal Prompt and Thin Adapter Contract feed an autonomous read-only Agent clamped to as_of, alongside a separate 20 percent random Retroactive QA Audit for accuracy measurement and drift detection.">
+  <defs>
+    <style>
+      :root {
+        --bg: #fdfcfa;
+        --card: #f5f1e8;
+        --inner: #fdfcfa;
+        --ink: #1c1b19;
+        --muted: #68655f;
+        --line: #cec9bf;
+        --rule: #e4e1db;
+        --accent: #3b5970;
+        --accent-bg: #eef3f6;
+        --accent-line: #b7cad7;
+        --pass: #2e6549;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #211f1c;
+          --card: #2b2925;
+          --inner: #211f1c;
+          --ink: #e6e1d6;
+          --muted: #9a958b;
+          --line: #4c4943;
+          --rule: #34312d;
+          --accent: #8daec7;
+          --accent-bg: #242c33;
+          --accent-line: #435766;
+          --pass: #7eb899;
+        }
+      }
+
+      .sans { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+      .frame { fill: var(--bg); stroke: var(--rule); stroke-width: 1; }
+      .panel { fill: var(--card); stroke: var(--line); stroke-width: 1; }
+      .row { fill: var(--inner); stroke: var(--rule); stroke-width: 1; }
+      .title { font-size: 13px; font-weight: 600; fill: var(--ink); }
+      .sub { font-size: 10.5px; fill: var(--muted); }
+      .label { font-size: 10px; font-weight: 600; letter-spacing: 0.06em; fill: var(--muted); text-transform: uppercase; }
+      .pipe { fill: none; stroke: var(--line); stroke-width: 1.25; stroke-linecap: round; stroke-linejoin: round; }
+
+      @keyframes pulse-q {
+        0%, 15% { stroke: var(--line); }
+        20%, 38% { stroke: var(--accent); stroke-width: 1.6; }
+        44%, 100% { stroke: var(--line); }
+      }
+      @keyframes pulse-r {
+        0%, 36% { stroke: var(--line); }
+        42%, 60% { stroke: var(--accent); stroke-width: 1.6; }
+        66%, 100% { stroke: var(--line); }
+      }
+      @keyframes pulse-audit {
+        0%, 60% { stroke: var(--line); }
+        66%, 88% { stroke: var(--pass); stroke-width: 1.6; }
+        94%, 100% { stroke: var(--line); }
+      }
+      @keyframes hi-clamp {
+        0%, 18% { stroke: var(--accent-line); }
+        24%, 58% { stroke: var(--accent); }
+        65%, 100% { stroke: var(--accent-line); }
+      }
+      @keyframes hi-async {
+        0%, 64% { stroke: var(--line); }
+        68%, 90% { stroke: var(--pass); }
+        96%, 100% { stroke: var(--line); }
+      }
+
+      .p-q { animation: pulse-q 9s infinite; }
+      .p-r { animation: pulse-r 9s infinite; }
+      .p-audit { animation: pulse-audit 9s infinite; }
+      .clamp-box { fill: var(--accent-bg); stroke: var(--accent-line); stroke-width: 1; animation: hi-clamp 9s infinite; }
+      .async-box { animation: hi-async 9s infinite; }
+    </style>
+
+    <marker id="arr2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 1.5 2 L 8.5 5 L 1.5 8 z" fill="var(--line)"/>
+    </marker>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="879" height="309" rx="6" class="frame"/>
+
+  <!-- Quiet Header -->
+  <text x="32" y="34" class="sans" font-size="12.5" font-weight="600" fill="var(--ink)">Inside the Harness</text>
+  <text x="848" y="34" text-anchor="end" class="sans" font-size="11" fill="var(--muted)">Agent-first · zero vendor rules · stdlib-only</text>
+  <line x1="32" y1="50" x2="848" y2="50" stroke="var(--rule)" stroke-width="1"/>
+
+  <!-- ================= COLUMN 1: CONTEXT ================= -->
+  <text x="32" y="76" class="sans label">Context</text>
+  <rect x="32" y="86" width="234" height="190" rx="5" class="panel"/>
+
+  <rect x="46" y="102" width="206" height="72" rx="4" class="row"/>
+  <text x="58" y="122" class="sans" font-size="12" font-weight="600" fill="var(--ink)">Universal Prompt</text>
+  <text x="58" y="140" class="sans sub">6 investigation axes &amp; hygiene</text>
+  <text x="58" y="156" class="sans sub">Fixed across all SIEMs &amp; models</text>
+
+  <rect x="46" y="188" width="206" height="72" rx="4" class="row"/>
+  <text x="58" y="208" class="sans" font-size="12" font-weight="600" fill="var(--ink)">Thin Adapter Contract</text>
+  <text x="58" y="226" class="sans sub">Dialect, modules, field map</text>
+  <text x="58" y="242" class="sans sub">Generated per environment</text>
+
+  <!-- Pipe: Context -> Runner -->
+  <path class="pipe" d="M 266 132 H 310" marker-end="url(#arr2)"/>
+
+  <!-- ================= COLUMN 2: LIVE EXECUTION & ISOLATION ================= -->
+  <text x="316" y="76" class="sans label">Live Triage &amp; Isolation</text>
+
+  <rect x="316" y="86" width="240" height="68" rx="5" class="panel"/>
+  <text x="332" y="111" class="sans title">Autonomous Agent</text>
+  <text x="332" y="129" class="sans sub">Any LLM (vLLM, Claude, Bedrock)</text>
+  <text x="332" y="144" class="mono" font-size="9.5" fill="var(--muted)">anti-loop cap · schema-free integrity</text>
+
+  <!-- Vertical Query / Rows Pipes -->
+  <path class="pipe p-q" d="M 408 154 V 180" marker-end="url(#arr2)"/>
+  <path class="pipe p-r" d="M 464 186 V 160" marker-end="url(#arr2)"/>
+  <text x="398" y="173" text-anchor="end" class="mono" font-size="9.5" fill="var(--muted)">query</text>
+  <text x="474" y="173" text-anchor="start" class="mono" font-size="9.5" fill="var(--muted)">rows</text>
+
+  <!-- Hard Anti-Leakage Wall -->
+  <rect x="316" y="186" width="240" height="32" rx="4" class="clamp-box"/>
+  <text x="436" y="206" text-anchor="middle" class="mono" font-size="10.2" font-weight="600" fill="var(--accent)">Hard Clamp: read-only · end ≤ as_of</text>
+
+  <!-- Clamp <-> SIEM Pipes -->
+  <path class="pipe p-q" d="M 408 218 V 236" marker-end="url(#arr2)"/>
+  <path class="pipe p-r" d="M 464 242 V 224" marker-end="url(#arr2)"/>
+
+  <!-- SIEM Telemetry -->
+  <rect x="316" y="242" width="240" height="34" rx="5" class="panel"/>
+  <text x="436" y="263" text-anchor="middle" class="sans" font-size="12" font-weight="500" fill="var(--ink)">SIEM / JSONL Telemetry</text>
+
+  <!-- Pipe into Retroactive Audit -->
+  <path class="pipe p-audit" stroke-dasharray="4 3" d="M 556 120 H 618" marker-end="url(#arr2)"/>
+  <text x="587" y="111" text-anchor="middle" class="mono" font-size="9.5" fill="var(--muted)">20%</text>
+  <text x="587" y="134" text-anchor="middle" class="mono" font-size="9.5" fill="var(--muted)">+6h</text>
+
+  <!-- ================= COLUMN 3: RETROACTIVE QA AUDIT ================= -->
+  <text x="624" y="76" class="sans label">Retroactive QA Audit</text>
+  <rect x="624" y="86" width="224" height="122" rx="5" class="panel async-box"/>
+  <text x="640" y="111" class="sans title">Delayed Audit Agent</text>
+  <text x="640" y="129" class="sans sub">Different model · QA, not live defense</text>
+  <line x1="640" y1="142" x2="832" y2="142" stroke="var(--rule)" stroke-width="1"/>
+  <text x="640" y="160" class="sans sub">· Random 20% of closed cases</text>
+  <text x="640" y="177" class="sans sub">· Checks post-close activity (+6h)</text>
+  <text x="640" y="194" class="sans sub">· Measures drift &amp; blind spots</text>
+
+  <!-- Audit -> Scorer -->
+  <path class="pipe" d="M 736 208 V 236" marker-end="url(#arr2)"/>
+
+  <!-- Scorer -->
+  <rect x="624" y="242" width="224" height="34" rx="5" class="panel"/>
+  <text x="736" y="263" text-anchor="middle" class="sans" font-size="11.5" font-weight="500" fill="var(--ink)">KPIs · Wilson CIs · Close-Error Est.</text>
+
+  <!-- Calm Moving Dots -->
+  <circle r="3.2" fill="var(--accent)" opacity="0">
+    <animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.18;0.20;0.36;0.39;1" dur="9s" repeatCount="indefinite"/>
+    <animateMotion keyPoints="0;0;1;1" keyTimes="0;0.19;0.37;1" calcMode="linear" dur="9s" repeatCount="indefinite" path="M 408 154 V 242"/>
+  </circle>
+  <circle r="3.2" fill="var(--accent)" opacity="0">
+    <animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.40;0.42;0.58;0.61;1" dur="9s" repeatCount="indefinite"/>
+    <animateMotion keyPoints="0;0;1;1" keyTimes="0;0.41;0.59;1" calcMode="linear" dur="9s" repeatCount="indefinite" path="M 464 242 V 154"/>
+  </circle>
+  <circle r="3.4" fill="var(--pass)" opacity="0">
+    <animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.64;0.66;0.84;0.88;1" dur="9s" repeatCount="indefinite"/>
+    <animateMotion keyPoints="0;0;1;1" keyTimes="0;0.65;0.85;1" calcMode="linear" dur="9s" repeatCount="indefinite" path="M 556 120 H 624"/>
+  </circle>
+</svg>

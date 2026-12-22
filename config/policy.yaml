@@ -1,0 +1,7 @@
+version: 1
+min_confidence: 0.0
+require_human_for_severity: []
+blocked_rules: []
+blocked_modules: []
+org_domains: []
+allowed_external_domains: []

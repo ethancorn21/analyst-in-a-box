@@ -211,7 +211,6 @@ class Specs(unittest.TestCase):
 
 class RunawayInRunner(unittest.TestCase):
     def test_runaway_escalates_and_is_counted(self):
-        from harness.gate import load_config
         from harness.runner import investigate
         from harness.scorer import score
 
@@ -222,7 +221,7 @@ class RunawayInRunner(unittest.TestCase):
                 raise Runaway("max_tokens reached")
 
         alert = {"alert_id": "A", "time": "2026-11-05T09:12:00Z", "module": "m", "rule_id": "r", "entities": {}}
-        case = investigate(alert, None, Exploding(), "sys", load_config(), max_turns=2)
+        case = investigate(alert, None, Exploding(), "sys", max_turns=2)
         self.assertEqual((case["error_kind"], case["outcome"]), ("runaway", "escalated"))
         summary = score([case], {"A": {"alert_id": "A", "label": "benign"}})
         self.assertEqual((summary["runaways"], summary["needless"]), (1, 1))

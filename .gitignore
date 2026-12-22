@@ -9,7 +9,8 @@ venv/
 runs/
 data/
 config/adapter_contract.md
-config/gate.local.yaml
+config/policy.local.yaml
 config/models.local.json
 adapters/my_siem.py
 .env
+.claude/

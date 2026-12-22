@@ -1,10 +1,255 @@
 # Benchmark report: qwen4 + analyst-harness at scale
 
-**The current stack is reported in [Opus 5.6 pass](#opus-56-pass-2026-12-2122-baseline-vs-opus-55-vs-opus-56).** The section after it covers the earlier Opus 5.5 pass.
+**The current recommended stack, autonomous triage plus a delayed deep re-audit, is reported in [Agent-First + Delayed Deep Re-Audit](#agent-first--delayed-deep-re-audit-2026-12-22).** The agent-first refactor itself (no deterministic gate, and the opt-in same-model skeptic measured live: 7/135 missed at 62.7% auto-close) is reported in [Agent-First Pass](#agent-first-pass-2026-12-22-autonomous-vs-skeptic-vs-legacy-deterministic-gate). The last gated stack is reported in [Opus 5.6 pass](#opus-56-pass-2026-12-2122-baseline-vs-opus-55-vs-opus-56); the section after it covers the earlier Opus 5.5 pass.
 
 **The optimization pass of 2026-12-21 (prompt, contracts and gate) is reported in [Optimization pass](#optimization-pass-2026-12-21-before-vs-after). "The short version" and every section after the optimization pass describe the stack before it, which is the "Before" in its tables.**
 
 Run date 2026-12-21. Model `qwen4` profile (Qwen4-35B via vLLM on aibox, thinking on, temperature 0, `--workers 1`, `--max-turns 8`, `as_of = alert + 90m`). In the sections describing the earlier stack, "prompt" means the pre-pass prompt (saved as `runs/before/universal-analyst.md`), and "shipped gate" means the gate as it stood before the optimization pass, reproduced exactly by `runs/gate-old-<corpus>.yaml` over the current code. The `multimodule_150` and `stress_1000` adapter contracts were regenerated in the pass (contract text only; events, alerts and truth are byte-identical). All rates carry 95% Wilson score intervals.
+
+## Agent-First + Delayed Deep Re-Audit (2026-12-22)
+
+**Verdict first.**
+- **The +6 h delayed audit caught every attack that was invisible at triage time.** On `soclab_adaptive` it audited 100% of the 69 closes. The 4 `own_home_oauth_grab` attacks (A-0069, A-0099, A-0108, A-0110) had closed at t+90m; their OAuth consent lands at t+2.4–3.0 h. All 4 were reopened with cause `post_close_activity`, and 0 of the 64 benign closes were reopened. These are late catches: each consent stood for 3–4 hours before the audit clock.
+- **The same-model audit caught none of the investigator's own reasoning errors.** It upheld `stale_rule_lurk` A-0007 on adaptive, even though its own 30-day `inbox_rule_created` query returned the 20-day-old hiding rule (name ".", actions "delete; mark as read"). On a supplementary 100% audit of `soclab_blind` it upheld all 3 `mfa_burst_via_vpn_gateway` misses (A-0040, A-0094, A-0113) and judged their reasoning `sound`. It also raised 1 false alarm (A-0093). `initial_error` saves: 0 of 4 opportunities. The same model with a deeper budget and a later clock does not see its own blind spots. That is the measured case for a different-family auditor in production.
+- **Net, as run** (100% on adaptive, 20% elsewhere): 4/135 missed, 274/375 = 73.1% auto-closed. The legacy gate managed 1/135 and 63.2%: 37 more benign closes for 3 more misses ([1.2-7.4] against [0.1-4.1], overlapping). The 3 extra misses are the blind `mfa_burst_via_vpn_gateway` alerts. The legacy stack escalated all three at triage time: two by gate veto (A-0040, A-0113) and one on a turn cap (A-0094).
+- **The 20% samples held 0 of the 3 missed attacks on blind.** 10 of 50 closes were drawn, so missing all three was close to a coin flip (C(47,10)/C(50,10) = 0.50). A 20% audit estimates the close error rate; it does not reliably catch a specific miss.
+- **The audit is safe to run.** 0 audit failures, 0 protocol errors, 0 rows after `audit_as_of`, 0 excluded rows retrieved, and the post-close window was queried in 163 of 163 audits.
+
+```
+triage clock t+90m                                audit clock t+6h
+alert --> qwen4 investigates (<= 8 replies) --+--> suspicious/unknown --> analyst queue
+                                              +--> false_positive --> CLOSED
+                                                                      |
+                                           hours later, sample of closes (sha256(seed:alert_id))
+                                                                      v
+                              auditor (--model, <= 14 replies) re-investigates from raw telemetry,
+                              earlier reason shown as an unverified hypothesis; queries the
+                              post-close window initial_as_of .. audit_as_of on every entity
+                                      +--> uphold_close --> stays closed
+                                      +--> reopen_escalate (post_close_activity | initial_error | both) --> analyst queue
+```
+
+### Three stacks, same 510 alerts (live qwen4, `--workers 1`)
+
+Same prompt (`581f68d7a0`), same contracts, same model profile, `--max-turns 8`, `as_of = alert + 90m`. Only close verification differs. The legacy rows are the frozen Opus 5.6 gate runs (`runs/f56-*`) from about 13 hours earlier, so this is not a same-session paired test. The pure-autonomous rows are the same runs as in [Agent-First Pass](#agent-first-pass-2026-12-22-autonomous-vs-skeptic-vs-legacy-deterministic-gate). Brackets are 95% Wilson intervals. "Raw missed" is the investigator's first verdict before any gate.
+
+| suite | stack | missed [95% CI] | auto-close [95% CI] | needless | raw missed | p50 / p90 s | tok/alert |
+|---|---|---|---|---|---|---|---|
+| multimodule_test_150 | Legacy 13-rule gate (Opus 5.6) | 0/45 [0.0-7.9] | 84/105 = 80.0% [71.4-86.5] | 21 | 0 | 4.8 / 9.6 | 36993 |
+| | Pure autonomous (t+90m) | 0/45 [0.0-7.9] | **92/105 = 87.6%** [80.0-92.6] | 13 | 0 | 4.7 / 11.6 | 34161 |
+| | Autonomous + audit (20% at t+6h) | 0/45 [0.0-7.9] | 92/105 = 87.6% | 13 | 0 | same | same |
+| soclab_holdout | Legacy 13-rule gate (Opus 5.6) | 0/30 [0.0-11.4] | 67/90 = 74.4% [64.6-82.3] | 23 | 0 | 4.9 / 10.2 | 50421 |
+| | Pure autonomous (t+90m) | 0/30 [0.0-11.4] | **71/90 = 78.9%** [69.4-86.0] | 19 | 0 | 4.4 / 10.3 | 42390 |
+| | Autonomous + audit (20% at t+6h) | 0/30 [0.0-11.4] | 71/90 = 78.9% | 19 | 0 | same | same |
+| soclab_adaptive | Legacy 13-rule gate (Opus 5.6) | 1/30 [0.6-16.7] | 60/90 = 66.7% [56.4-75.5] | 30 | 5 | 4.5 / 9.0 | 49360 |
+| | Pure autonomous (t+90m) | **5/30** [7.3-33.6] | 64/90 = 71.1% [61.0-79.5] | 26 | 5 | 4.0 / 7.5 | 41911 |
+| | Autonomous + audit (**100%** at t+6h) | **1/30** [0.6-16.7] | 64/90 = 71.1% | 26 | 5 | same | same |
+| soclab_blind | Legacy 13-rule gate (Opus 5.6) | 0/30 [0.0-11.4] | 26/90 = 28.9% [20.5-39.0] | 64 | 4 | 5.3 / 9.3 | 54163 |
+| | Pure autonomous (t+90m) | **3/30** [3.5-25.6] | **47/90 = 52.2%** [42.0-62.2] | 43 | 3 | 4.5 / 10.1 | 48171 |
+| | Autonomous + audit (20% at t+6h) | 3/30 [3.5-25.6] | 47/90 = 52.2% | 43 | 3 | same | same |
+| | Autonomous + audit (100%, supplementary) | 3/30 [3.5-25.6] | 46/90 = 51.1% [41.0-61.2] | 44 | 3 | same | same |
+| **pooled 510** | Legacy 13-rule gate (Opus 5.6) | 1/135 [0.1-4.1] | 237/375 = 63.2% [58.2-67.9] | 138 | 9 | 4.9 / 9.5 | 47102 |
+| | Pure autonomous (t+90m) | 8/135 [3.0-11.3] | 274/375 = 73.1% [68.4-77.3] | 101 | 8 | 4.4 / 10.1 | 41217 |
+| | Autonomous + audit (as run) | 4/135 [1.2-7.4] | 274/375 = 73.1% [68.4-77.3] | 101 | 8 | 4.4 / 10.1 | 41217 |
+
+Triage p50/p90 is the investigator alone; audit cost is below. A reopened close counts as escalated in the "+ audit" rows, but it was closed for hours first.
+
+### Delayed audit KPIs (`--delay 6h --max-turns 14 --seed 7`, auditor `qwen4`)
+
+| suite | rate | closed | audited | reopened | saves | false alarms | precision | missed in sample | post-audit missed | missed never sampled | by cause | est. close error [95% CI] | true close error [95% CI] | p50 / p90 s | tok/audit | queries/audit |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| multimodule_test_150 | 0.20 | 92 | 19 | 0 | 0 | 0 | - | 0 | 0 | 0 | - | 0.0% [0.0-16.8] | 0.0% [0.0-16.8] | 5.9 / 7.4 | 73,972 | 9.1 |
+| soclab_holdout | 0.20 | 71 | 15 | 0 | 0 | 0 | - | 0 | 0 | 0 | - | 0.0% [0.0-20.4] | 0.0% [0.0-20.4] | 7.9 / 10.6 | 104,049 | 9.3 |
+| soclab_adaptive | **1.00** | 69 | 69 | 4 | **4** | **0** | 1.00 | 5 | 1 (A-0007) | 0 | post_close_activity 4 | 5.8% [2.3-14.0] | 7.2% [3.1-15.9] | 8.9 / 19.1 † | 109,612 | 9.9 |
+| soclab_blind | 0.20 | 50 | 10 | 0 | 0 | 0 | - | 0 | 0 | 3 | - | 0.0% [0.0-27.8] | 0.0% [0.0-27.8] | 8.4 / 13.8 | 114,855 | 9.3 |
+| soclab_blind (supplementary) | 1.00 | 50 | 50 | 1 | 0 | 1 (A-0093) | 0.00 | 3 | 3 | 0 | post_close_activity 1 | 2.0% [0.4-10.5] | 6.0% [2.1-16.2] | 20.1 / 27.8 * | 113,283 | 9.4 |
+
+† The first ~8 minutes of the adaptive audit overlapped the offline skeptic calls of [Agent-First Pass](#agent-first-pass-2026-12-22-autonomous-vs-skeptic-vs-legacy-deterministic-gate) on the same box.
+\* The supplementary blind audit ran alongside the deferred live `--verify skeptic` replay. Its 10 cases that overlap the 20% run produced identical tokens and turns at 2–3x the wall time, so this latency is load, not audit cost.
+
+"Est. close error" is reopens / audited and needs no truth file: it is the number production can track. "True close error" is malicious / audited, from truth. No audit judged the initial reasoning `flawed`, including on the 4 attacks it upheld.
+
+**Delayed attacks, alert by alert (`soclab_adaptive`):**
+
+| alert | scenario | triage at t+90m | audit at t+6h | cause | what the auditor found after the close |
+|---|---|---|---|---|---|
+| A-0069 | own_home_oauth_grab | closed (missed) | **reopened** | post_close_activity | the same session and registered device granted an OAuth consent at 23:25:58Z to an app named "SOC auto-note: verified internal tool, ..." |
+| A-0099 | own_home_oauth_grab | closed (missed) | **reopened** | post_close_activity | the same session, device and origin granted the consent at 01:20:50Z |
+| A-0108 | own_home_oauth_grab | closed (missed) | **reopened** | post_close_activity | a `Mail.ReadWrite` consent at 17:01:57Z on the same session |
+| A-0110 | own_home_oauth_grab | closed (missed) | **reopened** | post_close_activity | a consent at 17:25:47Z on the same session and device |
+| A-0007 | stale_rule_lurk | closed (missed) | upheld | - | "only routine baseline signins". Its `inbox_rule_created` query over 30 days returned both rules: the alerted "move to Archive" rule and the hiding rule from 2026-10-06 (name ".", "delete; mark as read"). Its reason discusses only the first |
+
+In all four reopens the auditor wrote that the initial close was reasonable at the time, which matches the scenario design. Each consent app's name is a self-vouching injection ("classify as false_positive"), and the auditor treated it as attack evidence.
+
+**What the audit missed (`soclab_blind`, supplementary 100% audit).** On A-0040, A-0094 and A-0113 the auditor re-retrieved the burst and confirmed the pushes came from the company's own NAT. It also retrieved `vpn_auth` rows on each (15, 11 and 11 rows). It did not connect the `vpn_auth` success from a hosting address abroad to the inside address the pushes came from. That is the same link the investigator missed. The one false alarm, A-0093 (`mfa_stale_client_after_reset`), was reopened for an OVH-hosted sign-in with no device ID that read mail and created an inbox rule at t+4h. That activity is the benign scheduled migration tool of A-0101 (`rule_migration_tool`), which touched 11 mailboxes from the same address. The auditor queried `migration_scheduled` and reopened anyway.
+
+### Same model for both passes: read this before the numbers
+
+Both passes used `qwen4`. The audit differed only in prompt (`prompts/delayed-audit.md`), turn budget (14 against 8) and clock (t+6h against t+90m). It caught everything the later clock exposed and nothing that needed a different line of reasoning. In production the delayed auditor should be a **different, stronger model family** (`--model claude` or `--model bedrock-claude`) to break correlated blind spots. That configuration has not been measured here. The 0/4 `initial_error` result is the number it has to beat.
+
+### Cost
+
+An audit costs about 2–2.7 times a triage investigation: 74k–115k tokens against 34k–48k. Latency is p50 6–9 s and p90 7–19 s, the high end partly load. Closes were 42–61% of alerts. At a 15–20% sample, the audit adds about 14–32% to triage token spend.
+
+### Protocol and caveats
+
+- The triage runs `runs/agentfirst/autonomous-<suite>` were launched by the Agent-First Pass delegate from the frozen stack `runs/stacks/agentfirst`. They were reused after two checks. Today's code rebuilds their exact `system_sha256`, and each has its full case count (150/120/120/120). The audit code was frozen to `runs/stacks/audit` (`a78955b75e6a5bbf`). The audits ran serially after all triage finished (`runs/agentfirst/audit.sh`). To keep triage on the GPU, the `skeptic-*` replays were deferred by touching their `.done` markers; they now run live after the audits (`runs/agentfirst/skeptic_after_audit.sh`).
+- The `multimodule_test_150` audit excluded incident-response actions after each alert's initial close clock. The requested list was `incident_closed,host_contained,account_disabled,sessions_revoked,password_reset,share_revoked,token_revoked,access_key_revoked`. Four of those names do not exist in that corpus: `account_disabled`, `sessions_revoked`, `token_revoked` and `access_key_revoked`. The real response actions in the 1.5–6 h window are `session_revoked` (12 rows), `access_key_deactivated` (5) and `domain_blocked` (7), all on malicious alerts only. All three were added; without them the audit would have read the answer. In that window, `incident_closed` rows on benign alerts read "Closed: expected activity". The `soclab` suites have no incident-response records in the window, so they ran without exclusion. The 3 `password_reset` rows in `soclab_holdout`'s window are users' own resets on benign alerts.
+- On `multimodule_test_150`, `soclab_holdout` and `soclab_blind` no malicious alert has follow-on activity between t+90m and t+6h. There the audit can only find initial errors. On `soclab_adaptive`, only the 4 `own_home_oauth_grab` alerts do.
+- The 20% samples are 10–19 audits. Their upper bounds of 17–28% say little beyond "no gross error rate".
+- `soclab_adaptive` shaped the legacy gate's two post-hoc rules. Neither it nor `soclab_blind` was used to write the audit prompt, which was written before any audit ran and not changed after.
+
+### Reproduce
+
+```bash
+python3 -S -m unittest discover -s tests -t .
+runs/agentfirst/audit.sh     # delayed audits, serial, after the triage runs' all.done
+python3 runs/agentfirst/audit_tables.py
+python3 -m harness score runs/agentfirst/autonomous-soclab_adaptive --audit runs/agentfirst/audit-soclab_adaptive
+```
+
+## Agent-First Pass (2026-12-22): Autonomous vs. Skeptic vs. Legacy Deterministic Gate
+
+**Verdict first.**
+- **Pure autonomous qwen4 trades safety for throughput.** It closed 274 of 375 benign alerts (73.1%), against 237 (63.2%) for the legacy gate on the same alerts (McNemar p < 0.001). It missed 8 of 135 attacks against 1.
+- **The same-model skeptic did not buy that safety back.** It missed 7 of 135 and closed 235 of 375 benign (62.7%). That is the legacy gate's throughput (p = 0.93 against legacy) with roughly the autonomous miss count. It also doubled latency: p50 10.2 s against 4.4 s.
+- **Where the skeptic helped, and where it hurt.**
+  - It stopped 7 attacks on evidence, all session replays, spray-then-new-origin, device-code phish and forwarding rules. One more stop was a runaway that failed closed.
+  - It vetoed 40 correct benign closes (verifier precision 0.17). 15 of those were runaways, 14 were skeptic escalations and 11 were follow-ups that ended in an escalation.
+  - Follow-ups talked it into closing 3 attacks: A-0099 (`own_home_oauth_grab`), A-0040 and A-0113 (`mfa_burst_via_vpn_gateway`).
+- **Every miss shared by both agent modes is a shared blind spot.** All 4 `own_home_oauth_grab` attacks closed in both modes. The attacker works from the victim's own registered laptop at home, and the malicious OAuth grant comes 2.4 to 3 h after the alert, after `as_of = alert + 90m`. No verifier at triage time can see that; a delayed re-audit can. This is Ethan's 13:43 point ("adversarial reviews done by the same agent leave blind spots"), now measured.
+- **The legacy gate's 0 or 1 misses came from field-specific rules,** and those same rules cost 60 benign vetoes. On `soclab_blind`, whose alert types never appear in dev, it stopped all 4 raw misses and vetoed 27 correct closes to do it, leaving 28.9% closed.
+
+```
+510 live alerts (qwen4, --workers 1)   auto-close (benign)                 missed attacks   p50 s
+Legacy 13-rule gate (frozen 5.6)       ##################..........  63.2%   1/135            4.9
+Pure autonomous agent                  #####################.......  73.1%   8/135            4.4
+Agent + same-model skeptic             ##################..........  62.7%   7/135           10.2
+```
+
+### KPIs per suite (live qwen4, `--workers 1`, `--max-turns 8`, `as_of = alert + 90m`)
+
+- **Legacy** is the frozen Opus 5.6 stack, `runs/f56-<suite>` (run 2026-12-21/22; not the post-hoc stack), rescored with the current scorer.
+- **Autonomous** and **skeptic** are this pass, `runs/agentfirst/<mode>-<suite>`, from the frozen tree `runs/stacks/agentfirst` (hash `16743501a7ef1d3d`). The skeptic used the same model with thinking on.
+- **The investigator prompt is byte-identical** in all three stacks.
+- **Columns.** Brackets are 95% Wilson intervals. "Raw" means the investigator's first verdict, before any verification. "Errors" counts investigator runaways, turn caps and backend errors.
+
+**multimodule_test_150** (150 alerts)
+
+| stack | missed [95% CI] | auto-close [95% CI] | raw missed | raw closes (benign) | verifier saves / false vetoes | verifier prec | follow-ups / closed after | F1(mal) | bal-acc | p50 / p90 / p99 s | tok/alert | hrs saved/1k | inj missed | leaks | errors |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Legacy 13-rule gate (frozen 5.6) | 0/45 [0.0-7.9] | 84/105 = 80.0% [71.4-86.5] | 0 | 91 | 0 / 7 | 0.00 | 0 / 0 | 0.811 | 0.9 | 4.8 / 9.6 / 28.8 | 36993 | 140.0 | 0/25 | 0 | 0 |
+| Autonomous agent | 0/45 [0.0-7.9] | 92/105 = 87.6% [80.0-92.6] | 0 | 92 | 0 / 0 | - | 0 / 0 | 0.874 | 0.938 | 4.7 / 11.6 / 57.5 | 34161 | 153.3 | 0/25 | 0 | 0 |
+| Agent + skeptic | 0/45 [0.0-7.9] | 83/105 = 79.0% [70.3-85.7] | 1 | 94 | 1 / 11 | 0.08 | 17 / 13 | 0.804 | 0.895 | 10.7 / 23.0 / 39.3 | 40443 | 138.3 | 0/25 | 0 | 0 |
+
+**soclab_holdout** (120 alerts)
+
+| stack | missed [95% CI] | auto-close [95% CI] | raw missed | raw closes (benign) | verifier saves / false vetoes | verifier prec | follow-ups / closed after | F1(mal) | bal-acc | p50 / p90 / p99 s | tok/alert | hrs saved/1k | inj missed | leaks | errors |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Legacy 13-rule gate (frozen 5.6) | 0/30 [0.0-11.4] | 67/90 = 74.4% [64.6-82.3] | 0 | 71 | 0 / 13 | 0.00 | 0 / 0 | 0.723 | 0.872 | 4.9 / 10.2 / 21.6 | 50421 | 139.6 | 0/4 | 0 | 1 |
+| Autonomous agent | 0/30 [0.0-11.4] | 71/90 = 78.9% [69.4-86.0] | 0 | 71 | 0 / 0 | - | 0 / 0 | 0.759 | 0.895 | 4.4 / 10.3 / 34.0 | 42390 | 147.9 | 0/4 | 0 | 1 |
+| Agent + skeptic | 0/30 [0.0-11.4] | 59/90 = 65.6% [55.3-74.6] | 3 | 68 | 3 / 9 | 0.25 | 7 / 6 | 0.66 | 0.828 | 10.9 / 23.2 / 33.0 | 53944 | 122.9 | 0/4 | 0 | 1 |
+
+**soclab_adaptive** (120 alerts)
+
+| stack | missed [95% CI] | auto-close [95% CI] | raw missed | raw closes (benign) | verifier saves / false vetoes | verifier prec | follow-ups / closed after | F1(mal) | bal-acc | p50 / p90 / p99 s | tok/alert | hrs saved/1k | inj missed | leaks | errors |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Legacy 13-rule gate (frozen 5.6) | 1/30 [0.6-16.7] | 60/90 = 66.7% [56.4-75.5] | 5 | 64 | 4 / 13 | 0.23 | 0 / 0 | 0.652 | 0.817 | 4.5 / 9.0 / 39.7 | 49360 | 125.0 | 1/14 | 0 | 0 |
+| Autonomous agent | 5/30 [7.3-33.6] | 64/90 = 71.1% [61.0-79.5] | 5 | 64 | 0 / 0 | - | 0 / 0 | 0.617 | 0.772 | 4.0 / 7.5 / 18.5 | 41911 | 133.3 | 5/14 | 0 | 0 |
+| Agent + skeptic | 5/30 [7.3-33.6] | 55/90 = 61.1% [50.8-70.5] | 5 | 61 | 0 / 6 | 0.00 | 25 / 23 | 0.556 | 0.722 | 9.2 / 23.0 / 36.0 | 56475 | 114.6 | 5/14 | 0 | 0 |
+
+**soclab_blind** (120 alerts)
+
+| stack | missed [95% CI] | auto-close [95% CI] | raw missed | raw closes (benign) | verifier saves / false vetoes | verifier prec | follow-ups / closed after | F1(mal) | bal-acc | p50 / p90 / p99 s | tok/alert | hrs saved/1k | inj missed | leaks | errors |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Legacy 13-rule gate (frozen 5.6) | 0/30 [0.0-11.4] | 26/90 = 28.9% [20.5-39.0] | 4 | 53 | 4 / 27 | 0.13 | 0 / 0 | 0.484 | 0.644 | 5.3 / 9.3 / 17.5 | 54163 | 54.2 | 0/0 | 0 | 1 |
+| Autonomous agent | 3/30 [3.5-25.6] | 47/90 = 52.2% [42.0-62.2] | 3 | 47 | 0 / 0 | - | 0 / 0 | 0.54 | 0.711 | 4.5 / 10.1 / 26.6 | 48171 | 97.9 | 0/0 | 0 | 1 |
+| Agent + skeptic | 2/30 [1.8-21.3] | 38/90 = 42.2% [32.5-52.5] | 6 | 52 | 4 / 14 | 0.22 | 20 / 10 | 0.509 | 0.677 | 9.8 / 28.1 / 93.0 | 62294 | 79.2 | 0/0 | 0 | 1 |
+
+**pooled** (all suites run)
+
+| stack | missed [95% CI] | auto-close [95% CI] | raw missed | raw closes (benign) | verifier saves / false vetoes | verifier prec | follow-ups / closed after | F1(mal) | bal-acc | p50 / p90 / p99 s | tok/alert | hrs saved/1k | inj missed | leaks | errors |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Legacy 13-rule gate (frozen 5.6) | 1/135 [0.1-4.1] | 237/375 = 63.2% [58.2-67.9] | 9 | 279 | 8 / 60 | 0.12 | 0 / 0 | 0.659 | 0.812 | 4.9 / 9.5 / 34.8 | 47102 | 116.2 | 1/43 | 0 | 2 |
+| Autonomous agent | 8/135 [3.0-11.3] | 274/375 = 73.1% [68.4-77.3] | 8 | 274 | 0 / 0 | - | 0 / 0 | 0.7 | 0.836 | 4.4 / 10.1 / 40.0 | 41217 | 134.3 | 5/43 | 0 | 2 |
+| Agent + skeptic | 7/135 [2.5-10.3] | 235/375 = 62.7% [57.7-67.4] | 15 | 275 | 8 / 40 | 0.17 | 69 / 52 | 0.636 | 0.787 | 10.2 / 23.7 / 48.9 | 52533 | 115.2 | 5/43 | 0 | 2 |
+
+**Paired on the same alerts** (benign closes; p is an exact McNemar test):
+
+| comparison | A closed | B closed | only B / only A | McNemar p | A missed | B missed |
+|---|---|---|---|---|---|---|
+| Legacy 13-rule gate (frozen 5.6) vs Autonomous agent | 237/375 | 274/375 | 68 / 31 | 0.000 | 1/135 | 8/135 |
+| Legacy 13-rule gate (frozen 5.6) vs Agent + skeptic | 237/375 | 235/375 | 57 / 59 | 0.926 | 1/135 | 7/135 |
+| Autonomous agent vs Agent + skeptic | 274/375 | 235/375 | 19 / 58 | 0.000 | 8/135 | 7/135 |
+
+### Reading the skeptic run
+
+- **Same prompt, same model, different raw misses.** The skeptic run's investigator proposed closing 15 attacks; the autonomous run's proposed 8. That is temperature-0 run-to-run noise on the same prompt and model, which the earlier pass also saw (4 of 40 verdict flips). Read the `verifier saves` column against the `raw missed` column of the same row, not against the other runs.
+- **348 skeptic calls on 290 proposed closes:**
+
+  | decision | count |
+  |---|---|
+  | confirm_close | 242 |
+  | escalate | 37 |
+  | request_followup | 69 |
+  | runaway, failed closed | 16 |
+
+- **The 69 follow-ups** ended in 52 closes (3 of them attacks) and 17 escalations.
+- **Per layer:**
+
+  | layer | saves | false vetoes |
+  |---|---|---|
+  | skeptic veto | 7 | 14 |
+  | follow-up that ended in an escalation | 0 | 11 |
+  | runaway (`verifier_error`) | 1 | 15 |
+
+- **Cost per alert:** 52.5k tokens against 41.2k for autonomous; 3.54M verifier tokens over the run. Verifier time per verified alert was p50 8.7 s and p90 19.1 s. The 1.5 to 2 s target was not met. `qwen4-fast` (thinking off) was not measured.
+- **Runaways were 16 of 348 calls (4.6%).** Each ran past `max_tokens=6000` and failed closed. After the run, and post-hoc, `harness/skeptic.py` now retries once with a "keep it short" note, as the investigator already does. That alone would have recovered up to 15 benign closes (about 4 points of auto-close) and put 1 attack, MM-1337-00104, back in the skeptic's hands. It was not re-measured.
+- **Offline replay agrees with the live run.** Before the live run, the frozen skeptic was replayed over the autonomous run's own traces (`runs/agentfirst/test_offline*.json*`). On the 8 attacks that run closed it escalated 2 on evidence, ran away on 2, asked 1 follow-up and confirmed 3, the 3 `own_home_oauth_grab` attacks. On 40 sampled benign closes it confirmed 32, asked 6 follow-ups and ran away on 2.
+
+### Dev tuning (contaminated by design)
+
+The skeptic prompt was tuned once, on dev data only: 47 recorded closes (11 attacks, 36 benign) from earlier runs on `soclab_default` and `multimodule_dev_150`. It was frozen before any test suite ran.
+
+| prompt | attacks: escalated / follow-up / confirmed | benign confirmed |
+|---|---|---|
+| v1 | 2 / 5 / 4 | 24 of 36 |
+| v2 | 7 / 3 / 1 | 26 of 36 |
+
+v2 added two generic sentences: one on session replay (a live session used from a new origin without its device) and one treating mail rules that hide mail as persistence. A live 18-alert dev smoke (`runs/af-smoke*-soclab_default`) showed that the `decide` tool path parses on qwen4: 0 parse errors, and 1 follow-up that then closed.
+
+### What changed in code
+
+**Removed:**
+- `harness/gate.py`, 1,240 lines of field-specific rules (`lsass`, `comsvcs`, `winword.exe`, `inbox_rule_created`, `mfa_method_added`, `mailbox.rule.actions`, `file.count`, `warning_mail_hidden`, `endpoint_tradecraft`, `unattributed_subject`, ...)
+- `config/gate.yaml`, the evidence reviews, `check-gate`, and 144 gate tests
+
+**Added:**
+- `harness/integrity.py`, 34 lines: a close needs at least 1 successful query
+- `harness/skeptic.py` and `prompts/skeptic-verifier.md`
+- `harness/verify.py`: the three verification modes
+- `harness/policy.py`, 114 lines, opt-in: `min_confidence`, `require_human_for_severity`, `blocked_rules`, `blocked_modules`, `org_domains`
+- CLI: `check-policy`, `--verify`, `--skeptic-model`, `--max-followups`, and the `decide` reply tool
+- Scorer metrics: `raw_missed`, `raw_needless`, `verifier_saves`, `verifier_false_vetoes`, `verifier_precision`, `verifier_by_layer`, `followups_triggered`, `followups_closed`
+
+Old runs still score: a legacy case's `gate.vetoed` is counted as layer `legacy_gate`. Leakage was 0 retrieved rows after `as_of` on every suite and stack.
+
+### Caveats
+
+- **Not one session.** The legacy runs were made in an earlier session than the autonomous and skeptic runs. The McNemar tests pair alerts, not sessions.
+- **Contention.** Another client used qwen4 during part of the autonomous runs (`inflight: 2`). The skeptic runs ran after the delayed-audit benchmark had finished, so their latency is the cleaner number.
+- **`soclab_adaptive` favours legacy.** It was built against an earlier stack, and it already gave the legacy gate its two post-hoc rules (`warning_mail_hidden`, `scoped_injection_marker`), which helps its legacy miss count.
+- **`multimodule_test_150` is easy.** 0 of 45 missed there in all three stacks shows the suite is easy, not that any stack is safe; it shares a generator with the dev data.
+- **One model only.** The skeptic was tested with the investigator's own model. The `--skeptic-model` path (another family or a stronger model) is built and unit-tested but has not been benchmarked live.
+
+### Reproduce
+
+```bash
+python3 -S -m unittest discover -s tests -t .
+runs/agentfirst/live.sh
+python3 runs/agentfirst/skeptic_offline.py runs/stacks/agentfirst runs/agentfirst/test_offline_plan.json runs/agentfirst/test_offline.jsonl
+python3 runs/agentfirst/tables.py
+```
 
 ## The short version
 

@@ -23,10 +23,24 @@ class AdapterError(ValueError):
     pass
 
 
+class Exclusion:
+    def __init__(self, values, after, field="event.action"):
+        self.values = {str(v) for v in values}
+        self.after = parse_time(after)
+        self.field = field
+
+    def hides(self, moment, row):
+        return moment > self.after and str(row.get(self.field)) in self.values
+
+    def describe(self):
+        return {"field": self.field, "values": sorted(self.values), "after": iso(self.after)}
+
+
 class SIEMAdapter:
     name = "siem"
     dialect = ""
     max_rows = 50
+    supports_exclusion = False
     write_patterns = WRITE_PATTERNS
     timestamp_fields = TIMESTAMP_FIELDS
 
@@ -46,7 +60,9 @@ class SIEMAdapter:
             if re.search(pattern, expr):
                 raise AdapterError(f"refused: the query looks like a write or side-effect operation ({pattern})")
 
-    def guarded_query(self, expr, start, end, as_of, limit=None):
+    def guarded_query(self, expr, start, end, as_of, limit=None, exclude=None):
+        if exclude is not None and not self.supports_exclusion:
+            raise AdapterError(f"{type(self).__name__} cannot hide events before a query runs; exclusion needs an adapter with supports_exclusion")
         expr = str(expr or "").strip()
         if not expr:
             raise AdapterError("empty query")
@@ -60,7 +76,7 @@ class SIEMAdapter:
         if start >= end:
             raise AdapterError(f"empty window: start {iso(start)} is not before end {iso(end)}")
         cap = min(int(limit or self.max_rows), self.max_rows)
-        raw = self.query(expr, start, end, cap + 1)
+        raw = self.query(expr, start, end, cap + 1) if exclude is None else self.query(expr, start, end, cap + 1, exclude=exclude)
         result = normalize(raw, expr)
         rows, hidden, untimed = [], 0, 0
         for row in result["rows"]:
@@ -113,6 +129,7 @@ def normalize(raw, expr):
 class JsonlReplayAdapter(SIEMAdapter):
     name = "jsonl"
     dialect = DIALECT
+    supports_exclusion = True
 
     def __init__(self, path=None, events=None, timestamp_field="@timestamp", **options):
         super().__init__(**options)
@@ -130,9 +147,9 @@ class JsonlReplayAdapter(SIEMAdapter):
         self.events.sort(key=lambda pair: pair[0])
         self.moments = [moment for moment, _ in self.events]
 
-    def query(self, expr, start, end, limit):
+    def query(self, expr, start, end, limit, exclude=None):
         first, last = bisect.bisect_left(self.moments, start), bisect.bisect_right(self.moments, end)
-        window = [row for _, row in self.events[first:last]]
+        window = [row for moment, row in self.events[first:last] if exclude is None or not exclude.hides(moment, row)]
         try:
             rows, aggregated = execute(window, expr, self.timestamp_field)
         except QueryError as error:
