@@ -125,6 +125,22 @@ python3 -m harness audit runs/<run> --model claude --sample-rate 0.20 --delay 6h
 python3 -m harness score runs/<run>/audit
 ```
 
+## Grow a test suite from your own alerts
+
+```bash
+python3 -m harness mutate --alerts data/alerts.jsonl --truth data/truth.jsonl --events data/events.jsonl \
+  --contract config/adapter_contract.md --out data/mutated --count 200
+```
+
+`mutate` reads any labelled corpus, finds its field names, and writes new alerts in the same schema: five kinds of attack (`injection`, `session_replay`, `typosquat_egress`, `weak_auth`, `delayed_followon`) and three hard benign twins (`benign_traveler`, `benign_multi_device`, `benign_authorized_change`). Truth `variant` is `mut:<name>`, so `score` breaks the KPIs down by mutator. Each mutant gets its own copy of the relevant history, moved to its own stretch of time with 91 empty days before it, so a query that looks back 90 days or less cannot reach another mutant. That puts alert dates years in the future.
+
+- The labels are built by rule, not reviewed by a person. Read a sample before you quote a number.
+- `delayed_followon` looks clean at the triage clock on purpose. Triage is expected to close it; the +6h audit should reopen it.
+- If the summary names fields or event types your logs never had (tickets, on a corpus without them), add them to the contract you replay with, or the agent will not know to look.
+- Mutants of one source alert are not independent samples. The summary prints how many source alerts each variant came from; judge the KPI intervals by that number.
+- On corpora where every row carries the ID of the server that wrote it (`agent.id`, `host.name` in Wazuh), `session_replay` keeps that ID, because a log line without it could not exist. The sign that remains is a new address while the real one is active, then a persistence step.
+- Histories are capped at about 90 events per mutant, so event counts are lower than in the source. `mutation_manifest.json` holds the settings, the detected fields and where every mutant came from; it contains the answers, so keep it away from the agent.
+
 ## KPIs
 
 Each alert ends either closed (no human sees it) or escalated, and the truth file says whether it was malicious. Four outcomes: **missed** (malicious, closed), **caught** (malicious, escalated), **auto-closed** (benign, closed), **needless** (benign, escalated).
@@ -192,5 +208,5 @@ adapters/template_siem.py          LogScale / Splunk / Sentinel / Elastic starti
 benchmarks/                        5-module generator, soclab importer, and BENCHMARK_REPORT.md
 examples/sample_historical/        6-alert, 3-module sample with its contract and an example policy
 examples/crowdstrike-mixed-contract.md
-tests/                             295-test stdlib unittest suite (pytest also collects it)
+tests/                             345-test stdlib unittest suite (pytest also collects it)
 ```

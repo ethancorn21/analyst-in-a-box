@@ -89,6 +89,7 @@ It closes all 6, so it misses the 3 attacks, and the second look reopens those 3
 | `triage` | decides live alerts, prints one Decision JSON per alert, keeps no state of its own |
 | `replay` | runs old, resolved alerts and scores the result |
 | `audit` | investigates a sample of closed alerts again with later logs |
+| `mutate` | turns resolved alerts into a larger test set of new attacks and harmless look-alikes, in the same log format |
 
 **Any log tool: `cmd:`.** `--adapter 'cmd:./query.sh'` runs your own command for every search. It gets `{"expr", "start", "end", "limit"}` as JSON on stdin and the same values in `SIEM_QUERY`, `SIEM_START`, `SIEM_END` and `SIEM_LIMIT`. It prints rows as a JSON list, `{"rows": [...]}` or one JSON object per line.
 
@@ -154,11 +155,12 @@ The rest of this page is for people changing the code. The diagrams are generate
 
 | Module | Imports |
 |---|---|
-| `__main__` | `adapter`, `audit`, `clock`, `integrity`, `models`, `policy`, `probe`, `runner`, `scorer`, `skeptic`, `staged`, `verify` |
+| `__main__` | `adapter`, `audit`, `clock`, `integrity`, `models`, `mutate`, `policy`, `probe`, `runner`, `scorer`, `skeptic`, `staged`, `verify` |
 | `adapter` | `clock`, `query` |
 | `audit` | `adapter`, `clock`, `frame`, `models`, `runner` |
 | `dossier` | `frame`, `runner` |
 | `models` | `miniyaml` |
+| `mutate` | `adapter`, `clock`, `dossier`, `probe`, `query`, `runner`, `scorer` |
 | `policy` | `miniyaml` |
 | `probe` | `adapter`, `clock`, `dossier`, `query` |
 | `runner` | `clock`, `frame`, `models`, `verify` |
@@ -211,6 +213,7 @@ Run as `python3 -m harness <command>`.
 | `schema` | `cmd_schema` | list what an adapter can discover about its data |
 | `probe` | `cmd_probe` | check an adapter and a contract's example query, draft a contract; exit 1 on a problem |
 | `triage` | `cmd_triage` | decide live alerts, one Decision JSON each |
+| `mutate` | `cmd_mutate` | generate attacks and hard benign twins from a labelled corpus |
 
 | Helper | Purpose |
 |---|---|
@@ -302,6 +305,30 @@ Run as `python3 -m harness <command>`.
 | `draft_contract` | fill the contract template with those facts and leave the rest as `{{...}}` |
 | `clean_name`, `clean_names` | drop names that are too long or odd, because log values end up in a prompt |
 | `render` | text report |
+
+#### Corpus mutator: `mutate.py`
+
+```text
+alerts + truth + events
+   |  Corpus.survey   pass 1: field names, trigger events, one example row per event type
+   |  Corpus.slice    pass 2: each alert's own history, -30d..+6h, capped
+   v
+plan (mutator x source alert, shuffled) -> Case -> mutator plants rows -> finish (new ids, renames, time shift)
+
+ originals | 91+ empty days | mutant 1: -30d..+6h | 91+ empty days | mutant 2 | ...
+```
+
+| Function or class | Purpose |
+|---|---|
+| `mutate`, `write_corpus`, `render` | whole run, the four output files, the text summary |
+| `Schema` | find the time, id, action and shared-key fields by name, by the alerts' own entity values, and from the contract's table |
+| `Corpus`, `Stratum` | two streaming passes; keep the nearest, earliest and an even spread of rows per event type |
+| `Case` | one mutant in the making: the user's own account, assets, session and usual origin, and helpers that plant matching rows |
+| `MUTATORS`, `eligible_sources`, `plan` | the eight mutators, which source alerts each may use, and an even, shuffled assignment |
+| `finish`, `rename_map`, `next_shift` | new ids, entity renames and the whole-week shift that isolates a mutant |
+| `shift_dates` | move dates inside text too: ISO, syslog, web-log and audit formats |
+
+Time isolates mutants; renaming is a second layer. Shared accounts (`root`), plain-word hosts (`mail`) and anything the contract names keep their names, because renaming them would change the evidence.
 
 #### Offline query language: `query.py`
 

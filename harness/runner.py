@@ -32,6 +32,8 @@ NESTED_LEAK_KEYS = {
     "close_reason", "closure_reason", "analyst_notes", "assigned_to", "assignee", "truth", "is_true_positive", "true_positive",
     "false_positive", "case_status", "incident_status", "classification", "determination", "comments",
 }
+DISPOSITION_LANGUAGE = re.compile(
+    r"(?i)(true[ _-]?positive|false[ _-]?positive|benign[ _-]?positive|confirmed (malicious|benign|compromise)|closed as|resolved as|not malicious)")
 FOLLOWUP_REPLIES = 3
 FOLLOWUP = ("A verifier reviewed your proposed close and needs one answer before it can be accepted: {question}\n"
             "Answer it with one or two queries, then give your verdict again from all the evidence. "

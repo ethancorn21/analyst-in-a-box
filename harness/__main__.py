@@ -8,13 +8,13 @@ import sys
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
-from . import audit, probe, scorer
+from . import audit, mutate, probe, scorer
 from .adapter import AdapterError, load_adapter
 from .clock import iso, parse_duration, parse_time
 from .integrity import IntegrityConfigError, integrity_config
 from .models import BackendError, audit_spec, make_client, resolve_spec, skeptic_spec, stage_spec
 from .policy import PolicyConfigError, evaluate as evaluate_policy, ignored_keys, leaf_values, load_policy, policy_hash
-from .runner import as_of_for, load_alerts, read_jsonl, replay, select_split, sha256_text, strip_leaks
+from .runner import DISPOSITION_LANGUAGE, as_of_for, load_alerts, read_jsonl, replay, select_split, sha256_text, strip_leaks
 from .skeptic import Skeptic, build_system as skeptic_system
 from .staged import StagedConfig, build_bench, replay_staged, triage_alert
 from .verify import MODES, Verifier
@@ -628,10 +628,9 @@ def cmd_validate(args):
             notes.append(f"module {module}: {mal} malicious, {ben} benign")
             if not mal or not ben:
                 notes.append(f"  module {module} has only one class; its miss or auto-close rate cannot be measured")
-        leak_words = re.compile(r"(?i)(true[ _-]?positive|false[ _-]?positive|benign[ _-]?positive|confirmed (malicious|benign|compromise)|closed as|resolved as|not malicious)")
         for alert in alerts:
             text = json.dumps({k: v for k, v in alert.items() if k not in ("entities",)})
-            hit = leak_words.search(text)
+            hit = DISPOSITION_LANGUAGE.search(text)
             if hit:
                 problems.append(f"{alert['alert_id']}: alert text contains disposition language {hit.group(0)!r}")
     if args.events:
@@ -659,6 +658,18 @@ def cmd_schema(args):
     adapter = load_adapter(args.adapter, options_from(args.adapter_opt))
     schema = adapter.discover_schema()
     print(json.dumps(schema, indent=1, default=str) if schema is not None else f"{type(adapter).__name__} does not implement discover_schema()")
+    return 0
+
+
+def cmd_mutate(args):
+    variants = None
+    if args.variants is not None:
+        variants = split_list(args.variants)
+        if not variants:
+            raise UsageError(f"--variants is empty: use {', '.join(mutate.MUTATORS)}")
+    summary = mutate.mutate(args.alerts, args.truth, args.events, args.out, args.contract, args.count, args.per_source, variants, args.seed,
+                            args.include_originals, args.force)
+    print(json.dumps({"out": args.out, **summary}, indent=1) if args.json else mutate.render(summary, args.out))
     return 0
 
 
@@ -799,6 +810,22 @@ def build_parser():
     p.add_argument("--events")
     p.add_argument("--window", default="90m")
     p.set_defaults(func=cmd_validate)
+
+    p = sub.add_parser("mutate", help="generate attacks and hard benign twins from a labelled corpus, in its own schema")
+    p.add_argument("--alerts", required=True)
+    p.add_argument("--truth", required=True)
+    p.add_argument("--events", required=True)
+    p.add_argument("--contract", help="adapter contract; names the own domain, the shared-key fields and hosts or accounts to leave unrenamed")
+    p.add_argument("--out", required=True, help=f"directory for {', '.join(mutate.OUTPUTS)}")
+    size = p.add_mutually_exclusive_group()
+    size.add_argument("--count", type=int, help=f"mutants to generate, originals not counted (default {mutate.DEFAULT_COUNT})")
+    size.add_argument("--per-source", "--multiplier", type=int, dest="per_source", help="mutants per source alert on average, instead of --count")
+    p.add_argument("--variants", help=f"comma-separated subset of {', '.join(mutate.MUTATORS)}")
+    p.add_argument("--seed", type=int, default=mutate.DEFAULT_SEED, help=f"same inputs and seed, same bytes (default {mutate.DEFAULT_SEED})")
+    p.add_argument("--include-originals", action="store_true", help="also copy the source alerts, truth and events, unchanged")
+    p.add_argument("--force", action="store_true", help="overwrite existing files in --out")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_mutate)
 
     p = sub.add_parser("schema", help="print what an adapter can discover about its data")
     siem(p)

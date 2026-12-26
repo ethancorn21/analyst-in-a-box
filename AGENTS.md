@@ -21,7 +21,7 @@ python3 -m harness replay --alerts examples/sample_historical/alerts.jsonl --tru
   --model mock --out runs/selfcheck --force --audit-rate 1.0
 ```
 
-Expect 295 tests passing. Then the replay closes 6/6 alerts and misses the 3 attacks. The audit then reopens those 3 (`reopen_saves 3`, `reopen_false_alarms 0`, `triage + audit: missed 0/3`). That is the plumbing, not judgement. The mock investigator closes everything, and the mock auditor reopens any close with a follow-on action on the alert's entities. There is no deterministic gate; only a real model can judge.
+Expect 345 tests passing. Then the replay closes 6/6 alerts and misses the 3 attacks. The audit then reopens those 3 (`reopen_saves 3`, `reopen_false_alarms 0`, `triage + audit: missed 0/3`). That is the plumbing, not judgement. The mock investigator closes everything, and the mock auditor reopens any close with a follow-on action on the alert's entities. There is no deterministic gate; only a real model can judge.
 
 ## Step 1: Discover the environment and write the adapter contract
 
