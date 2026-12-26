@@ -9,7 +9,7 @@ import time
 from datetime import datetime, timezone
 
 from . import __version__
-from .clock import TimeSpecError, iso, parse_duration, parse_time, resolve
+from .clock import TimeSpecError, iso, parse_time, resolve, window_end
 from .frame import RESULT_CHARS, render, unframe
 from .models import BackendError, parse_reply, public_spec
 from .verify import Verifier, fresh_state
@@ -97,17 +97,26 @@ def strip_leaks(alert, extra=()):
     return clean, removed
 
 
+def check_alert(alert):
+    if not isinstance(alert, dict):
+        raise ValueError("alert is not a JSON object")
+    missing = [k for k in REQUIRED if alert.get(k) in (None, "")]
+    if missing:
+        raise ValueError(f"missing {', '.join(missing)}")
+    parse_time(alert["time"])
+
+
 def load_alerts(path, extra_strip=()):
     alerts, stripped = [], {}
     seen = set()
     for number, alert in enumerate(read_jsonl(path), 1):
-        missing = [k for k in REQUIRED if alert.get(k) in (None, "")]
-        if missing:
-            raise ValueError(f"{path} line {number}: missing {', '.join(missing)}")
+        try:
+            check_alert(alert)
+        except ValueError as error:
+            raise ValueError(f"{path} line {number}: {error}")
         if alert["alert_id"] in seen:
             raise ValueError(f"{path} line {number}: duplicate alert_id {alert['alert_id']}")
         seen.add(alert["alert_id"])
-        parse_time(alert["time"])
         clean, removed = strip_leaks(alert, extra_strip)
         for key in removed:
             stripped[key] = stripped.get(key, 0) + 1
@@ -129,7 +138,7 @@ def select_split(alerts, split, fraction, salt="analyst-harness"):
 
 def as_of_for(alert, window):
     alert_time = parse_time(alert["time"])
-    limit = alert_time + parse_duration(window)
+    limit = window_end(alert_time, window)
     if alert.get("as_of"):
         return alert_time, min(parse_time(alert["as_of"]), limit)
     return alert_time, limit

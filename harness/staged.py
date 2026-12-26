@@ -10,7 +10,7 @@ from . import __version__
 from .clock import iso
 from .dossier import DOSSIER_CHARS, HARNESS_VERDICT, ActionDispatcher, EvidenceToolbox, json_block, norm_four_way, strip_comments
 from .models import MAX_BATCH, STAGE_KEYS, BackendError, parse_reply, public_spec
-from .runner import as_of_for, finalize, git_commit, new_case, propose, sha256_text
+from .runner import as_of_for, check_alert, finalize, git_commit, new_case, propose, sha256_text
 from .verify import Verifier
 
 INVESTIGATOR_PROTOCOL = f"""# Reply protocol (evidence investigator)
@@ -179,7 +179,7 @@ class StagedRun:
         self.state = {"engine": "staged", "mode": "ai_search", "judge_verdict": None, "judge_verdicts": [], "evidence_rounds": 0,
                       "investigator_turns": 0, "followup_turns": 0, "investigate_queries": 0, "followup_queries": 0,
                       "hypotheses": None, "deciding_question": None, "notes": [], "missing_evidence": [], "search_status": None,
-                      "investigator_errors": 0, "action": None}
+                      "investigator_errors": 0, "investigator_error": None, "action": None}
         self.case["staged"] = self.state
 
     def complete(self, role, messages):
@@ -255,6 +255,7 @@ class StagedRun:
                 text = self.complete(self.investigator, self.session)
             except BackendError as error:
                 self.state["investigator_errors"] += 1
+                self.state["investigator_error"] = {"kind": error.kind, "message": str(error)}
                 self.search_error = error
                 self.search_status = "cut short by a model error; the evidence may be incomplete"
                 return
@@ -409,20 +410,32 @@ def read_text(path):
         return handle.read()
 
 
-def replay_staged(alerts, adapter, investigator_client, judge_client, investigator_prompt_path, judge_prompt_path, contract_path, verifier,
-                  out_dir, config=None, workers=4, meta_extra=None, progress=None, dispatcher=None):
+@dataclass(frozen=True)
+class Bench:
+    adapter: object
+    investigator: Role
+    judge: Role
+    verifier: Verifier
+    config: StagedConfig
+    dispatcher: ActionDispatcher
+    meta: dict
+
+    def run(self, alert):
+        return safe_investigate_staged(alert, self.adapter, self.investigator, self.judge, self.verifier, self.config, self.dispatcher)
+
+
+def build_bench(adapter, investigator_client, judge_client, investigator_prompt_path, judge_prompt_path, contract_path, verifier,
+                config=None, dispatcher=None):
     config = config or StagedConfig()
+    dispatcher = dispatcher or ActionDispatcher()
     investigator_prompt, judge_prompt, contract = read_text(investigator_prompt_path), read_text(judge_prompt_path), read_text(contract_path)
     investigator = Role(investigator_client, investigator_system_text(investigator_prompt, contract))
     judge = Role(judge_client, judge_system_text(judge_prompt, contract))
-    dispatcher = dispatcher or ActionDispatcher()
-    os.makedirs(out_dir, exist_ok=True)
-    started = datetime.now(timezone.utc)
     settings = asdict(config)
     meta = {
         "harness_version": __version__,
         "harness_commit": git_commit(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-        "started": iso(started),
+        "started": iso(datetime.now(timezone.utc)),
         "engine": "staged", "mode": "ai_search",
         "model": public_spec(investigator_client.spec),
         "judge_model": public_spec(judge_client.spec),
@@ -434,14 +447,22 @@ def replay_staged(alerts, adapter, investigator_client, judge_client, investigat
         "system_sha256": sha256_text(investigator.system + "\n" + judge.system),
         "verification": verifier.describe(),
         "as_of_window": settings.pop("window"), **settings, "max_queries_per_turn": MAX_BATCH,
-        "workers": workers, "alerts": len(alerts), "python": platform.python_version(),
+        "python": platform.python_version(),
         "dispatcher": {"class": type(dispatcher).__name__, "dry_run": getattr(dispatcher, "dry_run", True)},
     }
-    meta.update(meta_extra or {})
+    return Bench(adapter, investigator, judge, verifier, config, dispatcher, meta)
+
+
+def replay_staged(alerts, adapter, investigator_client, judge_client, investigator_prompt_path, judge_prompt_path, contract_path, verifier,
+                  out_dir, config=None, workers=4, meta_extra=None, progress=None, dispatcher=None):
+    bench = build_bench(adapter, investigator_client, judge_client, investigator_prompt_path, judge_prompt_path, contract_path, verifier, config, dispatcher)
+    os.makedirs(out_dir, exist_ok=True)
+    started = time.time()
+    meta = {**bench.meta, "workers": workers, "alerts": len(alerts), **(meta_extra or {})}
     cases = []
     path = os.path.join(out_dir, "cases.jsonl")
     with open(path, "w", encoding="utf-8") as handle, futures.ThreadPoolExecutor(max(1, workers)) as pool:
-        jobs = [pool.submit(safe_investigate_staged, a, adapter, investigator, judge, verifier, config, dispatcher) for a in alerts]
+        jobs = [pool.submit(bench.run, alert) for alert in alerts]
         for job in futures.as_completed(jobs):
             case = job.result()
             cases.append(case)
@@ -454,7 +475,66 @@ def replay_staged(alerts, adapter, investigator_client, judge_client, investigat
         for case in cases:
             handle.write(json.dumps(case, default=str) + "\n")
     meta["finished"] = iso(datetime.now(timezone.utc))
-    meta["wall_seconds"] = round(time.time() - started.timestamp(), 2)
+    meta["wall_seconds"] = round(time.time() - started, 2)
     with open(os.path.join(out_dir, "run_meta.json"), "w", encoding="utf-8") as handle:
         json.dump(meta, handle, indent=1, default=str)
     return cases, meta
+
+
+def last_red_lines(state):
+    verdicts = state.get("judge_verdicts") or []
+    return verdicts[-1]["red_lines"] if verdicts else []
+
+
+def decision_action(case):
+    action = ((case.get("staged") or {}).get("action") or {}).get("action")
+    if action == "auto_close" and case.get("outcome") == "closed" and not case.get("error"):
+        return "auto_close"
+    if action == "escalate_tp" and not case.get("error"):
+        return "escalate_tp"
+    return "escalate_human"
+
+
+def decision_reason(case):
+    state = case.get("verification") or {}
+    if case.get("error"):
+        return f"triage failed, so a person must decide: {case['error']}"
+    if state.get("vetoed"):
+        return f"close refused by {state['veto_by']}: {state['veto_reason']}. Judge: {case.get('model_reason') or 'no reason given'}"
+    return case.get("model_reason") or "no reason given"
+
+
+def decision_record(case):
+    state = case.get("staged") or {}
+    action = decision_action(case)
+    return {
+        "alert_id": case["alert_id"], "action": action, "verdict": state.get("judge_verdict") or "idk", "confidence": case.get("confidence"),
+        "reason": decision_reason(case), "red_lines": last_red_lines(state), "hypotheses": state.get("hypotheses"),
+        "deciding_question": state.get("deciding_question"), "audit_eligible": action == "auto_close",
+        "queries_run": len(case.get("queries") or []), "tool_errors": case.get("tool_errors") or 0, "seconds": case.get("seconds") or 0.0,
+        "tokens_in": case.get("tokens_in") or 0, "tokens_out": case.get("tokens_out") or 0, "error": case.get("error"),
+    }
+
+
+def failed_decision(alert, error):
+    alert_id = alert.get("alert_id") if isinstance(alert, dict) else None
+    return decision_record({"alert_id": alert_id, "error": str(error)})
+
+
+def refuse_partial_search(case):
+    state = case.get("staged") or {}
+    cause = state.get("investigator_error")
+    if not cause or case.get("error"):
+        return case
+    message = f"the investigator model failed before it finished searching: {cause['message']}"
+    action = {**(state.get("action") or {}), "action": "escalate_analyst", "reason": message}
+    return {**case, "error": message, "error_kind": cause["kind"], "final_verdict": "unknown", "outcome": "escalated", "staged": {**state, "action": action}}
+
+
+def triage_alert(alert, bench):
+    try:
+        check_alert(alert)
+        case = refuse_partial_search(bench.run(alert))
+        return decision_record(case), case
+    except Exception as error:
+        return failed_decision(alert, f"{type(error).__name__}: {error}"), None

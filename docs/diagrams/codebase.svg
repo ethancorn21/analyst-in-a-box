@@ -22,8 +22,8 @@ text{fill:var(--fg);font-size:12.5px}
 <text class="note" text-anchor="start" x="30" y="134">ways to run</text>
 <polygon class="node" points="142.0,100.0 234.0,100.0 248.0,130 234.0,160.0 142.0,160.0 128.0,130"/>
 <text text-anchor="middle" font-weight="600" x="188" y="118.5">staged</text>
-<text text-anchor="middle" x="188" y="134.5">not in this</text>
-<text text-anchor="middle" x="188" y="150.5">design</text>
+<text text-anchor="middle" x="188" y="134.5">investigator</text>
+<text text-anchor="middle" x="188" y="150.5">and judge</text>
 <polygon class="node" points="268.0,100.0 360.0,100.0 374.0,130 360.0,160.0 268.0,160.0 254.0,130"/>
 <text text-anchor="middle" font-weight="600" x="314" y="118.5">audit</text>
 <text text-anchor="middle" x="314" y="134.5">second look at</text>
@@ -32,6 +32,10 @@ text{fill:var(--fg);font-size:12.5px}
 <text text-anchor="middle" font-weight="600" x="440" y="118.5">scorer</text>
 <text text-anchor="middle" x="440" y="134.5">grades the</text>
 <text text-anchor="middle" x="440" y="150.5">results</text>
+<polygon class="node" points="506.0,100.0 626.0,100.0 626.0,160.0 506.0,160.0"/>
+<text text-anchor="middle" font-weight="600" x="566" y="118.5">probe</text>
+<text text-anchor="middle" x="566" y="134.5">checks your</text>
+<text text-anchor="middle" x="566" y="150.5">connector</text>
 <text class="note" text-anchor="start" x="30" y="208">evidence</text>
 <polygon class="node" points="128.0,174.0 248.0,174.0 248.0,234.0 128.0,234.0"/>
 <text text-anchor="middle" font-weight="600" x="188" y="192.5">dossier</text>

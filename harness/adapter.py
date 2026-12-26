@@ -1,7 +1,9 @@
 import bisect
 import importlib
 import json
+import os
 import re
+import subprocess
 
 from .clock import TimeSpecError, iso, parse_time
 from .query import DIALECT, IndexedRow, QueryError, execute, flatten
@@ -16,6 +18,8 @@ WRITE_PATTERNS = (
 AGGREGATE_PATTERN = re.compile(
     r"(?i)\b(groupBy|stats|eventstats|streamstats|summarize|timechart|chart|top|rare|count\s*\(|distinct|STATS\s+|aggs|terms)\b"
 )
+DEFAULT_TIMEOUT = 120
+STDERR_CHARS = 500
 TIMESTAMP_FIELDS = ("@timestamp", "timestamp", "_time", "time", "TimeGenerated", "event.created")
 
 
@@ -157,21 +161,100 @@ class JsonlReplayAdapter(SIEMAdapter):
         return {"rows": rows[:limit], "truncated": len(rows) > limit, "total_hint": len(rows), "aggregated": aggregated}
 
     def discover_schema(self):
-        fields, modules = {}, {}
-        for _, row in self.events:
-            for key in row:
-                fields[key] = fields.get(key, 0) + 1
-            module = str(row.get("module") or row.get("event.module") or "unknown")
-            action = row.get("event.action") or row.get("event.type") or row.get("event.category")
-            if action is not None:
-                modules.setdefault(module, set()).add(str(action))
         return {
             "events": len(self.events),
-            "fields": dict(sorted(fields.items())),
-            "modules": {k: sorted(v) for k, v in sorted(modules.items())},
+            **describe_rows(row for _, row in self.events),
             "first": iso(self.events[0][0]) if self.events else None,
             "last": iso(self.events[-1][0]) if self.events else None,
         }
+
+
+def describe_rows(rows):
+    fields, modules = {}, {}
+    for row in rows:
+        for key in row:
+            fields[key] = fields.get(key, 0) + 1
+        module = str(row.get("module") or row.get("event.module") or "unknown")
+        action = row.get("event.action") or row.get("event.type") or row.get("event.category")
+        if action is not None:
+            modules.setdefault(module, set()).add(str(action))
+    return {"fields": dict(sorted(fields.items())), "modules": {k: sorted(v) for k, v in sorted(modules.items())}}
+
+
+def tail(text, limit=STDERR_CHARS):
+    return (text or "").strip()[-limit:]
+
+
+def parse_document(text):
+    try:
+        return True, json.loads(text)
+    except ValueError:
+        return False, None
+
+
+def parse_json_line(number, line):
+    whole, row = parse_document(line)
+    if not whole or not isinstance(row, dict):
+        raise AdapterError(f"command output line {number} is not a JSON object: {line[:200]!r}")
+    return row
+
+
+def parse_command_output(stdout, stderr=""):
+    text = stdout.lstrip("\ufeff").strip()
+    if not text:
+        if tail(stderr):
+            raise AdapterError(f"command printed no output but wrote to stderr (print [] when nothing matched): {tail(stderr)}")
+        return {"rows": []}
+    whole, document = parse_document(text)
+    if whole and isinstance(document, list):
+        return {"rows": document}
+    if whole and isinstance(document, dict):
+        return document if "rows" in document else {"rows": [document]}
+    return {"rows": [parse_json_line(number, line) for number, line in enumerate(text.split("\n"), 1) if line.strip()]}
+
+
+class CommandSIEMAdapter(SIEMAdapter):
+    name = "cmd"
+
+    def __init__(self, command="", dialect="", timeout=DEFAULT_TIMEOUT, schema_cmd=None, **options):
+        super().__init__(**options)
+        self.command = str(command).strip()
+        if not self.command:
+            raise AdapterError("cmd adapter needs a shell command: cmd:<shell command>")
+        self.dialect = str(dialect or "")
+        self.schema_cmd = schema_cmd
+        try:
+            self.timeout = float(timeout)
+        except (TypeError, ValueError):
+            raise AdapterError(f"cmd adapter: timeout must be a number of seconds, not {timeout!r}")
+        if not self.timeout > 0:
+            raise AdapterError(f"cmd adapter: timeout must be greater than 0, not {timeout!r}")
+
+    def run(self, command, payload="", variables=None):
+        try:
+            done = subprocess.run(command, shell=True, input=payload, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                  timeout=self.timeout, env={**os.environ, **(variables or {})})
+        except subprocess.TimeoutExpired:
+            raise AdapterError(f"command timed out after {self.timeout:g} s")
+        except (OSError, ValueError) as error:
+            raise AdapterError(f"command could not run: {error}")
+        if done.returncode:
+            raise AdapterError(f"command exited with status {done.returncode}: {tail(done.stderr) or tail(done.stdout) or 'no output'}")
+        return done
+
+    def query(self, expr, start, end, limit):
+        request = {"expr": expr, "start": iso(start), "end": iso(end), "limit": limit}
+        variables = {"SIEM_QUERY": expr, "SIEM_START": request["start"], "SIEM_END": request["end"], "SIEM_LIMIT": str(limit)}
+        done = self.run(self.command, json.dumps(request), variables)
+        return parse_command_output(done.stdout, done.stderr)
+
+    def discover_schema(self):
+        if not self.schema_cmd:
+            return None
+        whole, schema = parse_document(self.run(self.schema_cmd).stdout)
+        if not whole or not isinstance(schema, (dict, list)):
+            raise AdapterError("schema_cmd must print one JSON object or list")
+        return schema
 
 
 class MockSIEMAdapter(SIEMAdapter):
@@ -200,8 +283,10 @@ def load_adapter(spec, options=None):
         return MockSIEMAdapter(**options)
     if spec.startswith("jsonl:"):
         return JsonlReplayAdapter(path=spec[len("jsonl:"):], **options)
+    if spec.startswith("cmd:"):
+        return CommandSIEMAdapter(**{**options, "command": spec[len("cmd:"):]})
     if ":" not in spec:
-        raise AdapterError(f"adapter {spec!r}: use mock, jsonl:<events.jsonl>, or <module.path>:<ClassName>")
+        raise AdapterError(f"adapter {spec!r}: use mock, jsonl:<events.jsonl>, cmd:<shell command>, or <module.path>:<ClassName>")
     module_name, class_name = spec.rsplit(":", 1)
     try:
         module = importlib.import_module(module_name)

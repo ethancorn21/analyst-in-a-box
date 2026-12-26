@@ -2,7 +2,7 @@
 
 **It tests whether an AI can be trusted to close security alerts.** You give it alerts your team has already resolved. The AI investigates each one again without seeing the answer, and you get a score: how many real attacks it would have closed, and how many harmless alerts it would have passed to a person.
 
-It does not watch live alerts, and it does not change anything in your systems.
+The same AI and the same checks can also decide live alerts one at a time (`triage`, section 5). Either way the tool only reads your logs and prints a decision. It changes nothing in your systems, and it is not an app: no server, no database, no screen. It translates between any log tool and any AI.
 
 **How to read the diagrams**
 
@@ -70,26 +70,74 @@ python3 -m harness replay \
 
 It closes all 6, so it misses the 3 attacks, and the second look reopens those 3. This only shows that the parts are connected; it says nothing about how good a real AI is.
 
-## 5. What is not automatic yet
+## 5. The translation layer
+
+```text
+ your alerts            this tool                                      any AI
+ (JSON)  ---------->  alert + data guide + instructions  ---------->  openai, anthropic, bedrock,
+                              ^        |                               gemini, or a command-line AI (cli)
+                              |        v                                      |
+ any log tool  <------  guarded search: read-only,     <---- search ----------+
+ (cmd:, jsonl:,         time limit, row limit           ---- rows ----------->|
+  module:Class)                                                               |
+ your tools    <------  Decision JSON, one line per alert  <---- verdict -----+
+```
+
+| Command | What it does |
+|---|---|
+| `probe` | checks that a log tool answers, that writes are refused and that timestamps are readable; can draft the data guide |
+| `triage` | decides live alerts, prints one Decision JSON per alert, keeps no state of its own |
+| `replay` | runs old, resolved alerts and scores the result |
+| `audit` | investigates a sample of closed alerts again with later logs |
+
+**Any log tool: `cmd:`.** `--adapter 'cmd:./query.sh'` runs your own command for every search. It gets `{"expr", "start", "end", "limit"}` as JSON on stdin and the same values in `SIEM_QUERY`, `SIEM_START`, `SIEM_END` and `SIEM_LIMIT`. It prints rows as a JSON list, `{"rows": [...]}` or one JSON object per line.
+
+- The search text is written by an AI that reads untrusted logs. Pass it on as data (`"$SIEM_QUERY"` in quotes, or stdin); never `eval` it or paste it into another command line.
+- Exit non-zero when the search fails (with `curl`, pass `--fail`): an error page printed as a JSON object with exit 0 would be read as one row. Print `[]` when nothing matched. Empty output also counts as no rows, unless the command wrote to stderr: then it counts as a failure.
+- Apply `SIEM_START` and `SIEM_END` in the log tool, and keep a timestamp on every row. The tool drops rows after the cut-off, but it cannot see inside a count.
+- The limit is one more than the row cap, so that a cut-off result can be recognised.
+- Options (`--adapter-opt key=value`): `dialect`, `max_rows`, `timeout` (seconds, default 120), `schema_cmd` (prints `{"fields": [...], "modules": {"<module>": ["<event type>"]}}`).
+
+**Any AI.** `gemini:<model>` calls the Gemini API. `cli:<command>` runs a command-line AI that is already signed in on this machine; the `claude-cli` and `codex-cli` profiles start it in an empty folder. `claude-cli` runs with no tools. `codex-cli` runs in its read-only sandbox, which can still read files on this machine. A command-line AI cannot be held to `max_tokens`, and one that prints plain text reports no token counts (they show as 0).
+
+**Live decisions.**
+
+```bash
+your-alert-source | python3 -m harness triage --alert - --adapter 'cmd:./query.sh' \
+  --model gemini --judge-model claude-cli --trace-dir runs/live --audit-queue runs/live-queue.jsonl
+```
+
+| `action` | When |
+|---|---|
+| `auto_close` | the judge says harmless and every check that is turned on passes |
+| `escalate_tp` | the judge says it is an attack |
+| `escalate_human` | anything else: undecided, a check refused the close, a bad alert, or any error |
+
+The exit code is 0 even when alerts fail, because each failure is a decision for a person; it is 2 for a wrong command line or setup. `--on-decision '<command>'` gets each decision on stdin; if that command fails, a warning goes to stderr and the decision stands. The clock is `now` unless `--window 90m` or similar is given.
+
+For the later audit, run `audit runs/live` a few hours afterwards, or move the queue file to `<folder>/cases.jsonl` and run `audit <folder>` with `--adapter`, `--contract` and `--model`. Each queued alert has an `audit_due` time, 6 hours after its decision clock. The audit clock is alert time plus `--delay`, so raise `--delay` for alerts that were already hours old when they were triaged; the audit refuses a clock that is not later than the first one.
+
+## 6. What is not automatic yet
 
 | You still have to | Today |
 |---|---|
-| Write the data guide | fill in `templates/adapter-contract.template.md` |
-| Connect a live SIEM | adapt a starter connector that has never run against a real SIEM |
+| Write the data guide | `probe --write-contract` drafts it from `templates/adapter-contract.template.md`; a person checks and finishes it |
+| Connect a live SIEM | write a small command for `cmd:`, or adapt a starter connector that has never run against a real SIEM |
 | Export alerts and the answer key | nothing exports them for you |
 | Choose an AI | edit `config/models.json` and add its credentials |
-| Run it continuously | you start each run by hand |
+| Run it continuously | your own scheduler or alert pipeline calls `triage` and `audit` |
+| Act on a decision | `--on-decision` hands it to your own command |
 
 If the AI cannot be reached, every alert goes to a person, so the score shows 0 missed attacks. Check the error count (`backend-err`) before trusting a result.
 
-## 6. Codebase map
+## 7. Codebase map
 
 ![Where each job lives in the code](diagrams/codebase.svg)
 
 ```text
 analyst-in-a-box/
 ├── harness/          core package, standard library only
-├── prompts/          investigator, planner, judge, reviewer and auditor instructions
+├── prompts/          investigator, judge, reviewer and auditor instructions
 ├── templates/        blank adapter contract
 ├── config/           model profiles, optional policy
 ├── adapters/         starting points for LogScale, Splunk, Sentinel, Elastic
@@ -102,16 +150,17 @@ analyst-in-a-box/
 
 ## For developers
 
-The rest of this page is for people changing the code. The diagrams are generated: edit `docs/diagrams/build.py`, then run `python3 docs/diagrams/build.py`. Describes the working tree of 2026-12-22, including uncommitted work.
+The rest of this page is for people changing the code. The diagrams are generated: edit `docs/diagrams/build.py`, then run `python3 docs/diagrams/build.py`.
 
 | Module | Imports |
 |---|---|
-| `__main__` | `adapter`, `audit`, `clock`, `integrity`, `models`, `policy`, `runner`, `scorer`, `skeptic`, `staged`, `verify` |
+| `__main__` | `adapter`, `audit`, `clock`, `integrity`, `models`, `policy`, `probe`, `runner`, `scorer`, `skeptic`, `staged`, `verify` |
 | `adapter` | `clock`, `query` |
 | `audit` | `adapter`, `clock`, `frame`, `models`, `runner` |
 | `dossier` | `frame`, `runner` |
 | `models` | `miniyaml` |
 | `policy` | `miniyaml` |
+| `probe` | `adapter`, `clock`, `dossier`, `query` |
 | `runner` | `clock`, `frame`, `models`, `verify` |
 | `scorer` | `clock` |
 | `skeptic` | `frame`, `models` |
@@ -120,22 +169,23 @@ The rest of this page is for people changing the code. The diagrams are generate
 
 `clock`, `frame`, `integrity`, `miniyaml`, `query` import no other harness module.
 
-### Where the code differs from this design
+### Two engines
 
-The design above is one AI that chooses every search. That is what the default mode (`react`) does today. The code also has these, which run searches that were written in advance:
+Both let the AI write every search. Neither runs searches written in advance.
 
-| In the code | What it does | Where |
-|---|---|---|
-| Fixed-step mode (`--engine staged`) | runs a set list of searches, then asks a planner and a judge | `harness/staged.py`, `prompts/evidence-planner.md`, `prompts/dossier-judge.md` |
+| Engine | How it decides | Used by | Where |
+|---|---|---|---|
+| `react` (default for `replay`) | one AI searches, then gives the verdict | `replay` | `harness/runner.py`, `prompts/universal-analyst.md` |
+| `staged` | an investigator searches and hands off; a judge with a clean context decides from the rows alone and may ask for missing evidence | `triage`, `replay --engine staged` | `harness/staged.py`, `harness/dossier.py`, `prompts/evidence-investigator.md`, `prompts/dossier-judge.md` |
 
-These files have never been committed, so deleting any of them is permanent.
+The judge can be a different, stronger model: `--judge-model`. The diagrams show `react`.
 
 ### Where each diagram step lives
 
 | Step in the diagrams | File |
 |---|---|
 | Prepare the alert, AI analyst | `harness/runner.py` |
-| SIEM connector | `harness/adapter.py` |
+| SIEM connector | `harness/adapter.py`, checked by `harness/probe.py` |
 | Did it search? | `harness/integrity.py` |
 | Your rules | `harness/policy.py` |
 | Second AI reviewer | `harness/skeptic.py` |
@@ -159,12 +209,17 @@ Run as `python3 -m harness <command>`.
 | `check-policy` | `cmd_check_policy` | apply a policy to a recorded run with no model calls |
 | `validate` | `cmd_validate` | check an export for leaked answers and coverage |
 | `schema` | `cmd_schema` | list what an adapter can discover about its data |
+| `probe` | `cmd_probe` | check an adapter and a contract's example query, draft a contract; exit 1 on a problem |
+| `triage` | `cmd_triage` | decide live alerts, one Decision JSON each |
 
 | Helper | Purpose |
 |---|---|
 | `build_parser`, `main` | define the CLI, dispatch, map errors to exit code 2 |
 | `build_verifier` | assemble integrity, policy and skeptic from the flags |
-| `run_staged` | build the planner and judge clients for `--engine staged` |
+| `staged_parts`, `run_staged` | build the investigator and judge clients, run `replay --engine staged` |
+| `alerts_in`, `read_triage_input`, `cleaned` | read live alerts from a file or stdin, drop disposition fields |
+| `deliver`, `attempt`, `run_hook`, `queue_record`, `open_trace`, `append_line`, `check_appendable` | print a decision, then trace, queue and hook it; a failure there is a warning |
+| `make_adapters_importable`, `require_contract`, `default_verify` | shared command setup |
 | `run_audit`, `emit_audit`, `audit_progress` | run, print and report audit progress |
 | `emit_score`, `truth_for`, `verify_label` | write `summary.json`, find the truth file, name a run's verify mode |
 | `add_thresholds`, `threshold_args`, `output_format` | shared CLI flags |
@@ -190,19 +245,23 @@ Run as `python3 -m harness <command>`.
 | `norm_verdict` | map synonyms such as `benign` or `malicious` to the three verdicts |
 | `sha256_file`, `sha256_text`, `git_commit` | provenance recorded with each run |
 
-#### Fixed-step mode: `staged.py`
+#### Investigator and judge: `staged.py`
 
 | Function or class | Purpose |
 |---|---|
+| `build_bench`, `Bench` | clients, prompts, contract, verifier and provenance shared by `replay` and `triage` |
 | `replay_staged` | run all alerts, write `cases.jsonl` and `run_meta.json` |
+| `triage_alert` | one live alert to a decision and its trace; any crash becomes `escalate_human` |
+| `refuse_partial_search` | live only: escalate when the investigator model failed partway, whatever the judge said. `replay` keeps the judge's verdict |
+| `decision_record`, `decision_action`, `decision_reason`, `failed_decision` | turn a case into the Decision JSON |
 | `investigate_staged`, `safe_investigate_staged` | one alert; a crash becomes an escalated case |
-| `StagedRun.run` | prefetch, plan, execute, judge, decide, dispatch |
-| `StagedRun.call` | one model reply, with one retry |
-| `StagedRun.plan`, `StagedRun.execute` | ask for queries, run them |
-| `StagedRun.judge_once`, `StagedRun.adjudicate`, `StagedRun.gather` | judge rounds and the follow-up evidence between them |
+| `StagedRun.run` | investigate, judge, decide, dispatch |
+| `StagedRun.complete` | one model reply, with one retry after a cut-off |
+| `StagedRun.investigate`, `StagedRun.follow_up`, `StagedRun.search`, `StagedRun.run_batch` | the investigator's turns and the searches it writes |
+| `StagedRun.judge_once`, `StagedRun.adjudicate` | judge rounds, with follow-up searches between them |
 | `StagedRun.decide`, `StagedRun.fail`, `StagedRun.finish` | verify the verdict, escalate on failure, close out the case |
-| `planner_system_text`, `judge_system_text`, `alert_block`, `planner_message`, `judge_message` | build what each model reads |
-| `clean_queries`, `text_list`, `strip_comments`, `read_text` | sanitise model output and files |
+| `investigator_system_text`, `judge_system_text`, `alert_block`, `followup_request`, `judge_message` | build what each model reads |
+| `requested_queries`, `investigator_action`, `investigator_problem`, `judge_problem`, `clean_hypotheses`, `text_list`, `read_text` | read and sanitise model output and files |
 
 #### Evidence dossier: `dossier.py`
 
@@ -222,12 +281,27 @@ Run as `python3 -m harness <command>`.
 | `SIEMAdapter.guarded_query` | the only path the model's queries take: read-only check, clamp, cap |
 | `SIEMAdapter.check_read_only`, `row_time` | refuse write-like queries, read a row's timestamp |
 | `SIEMAdapter.discover_schema` | optional schema listing |
+| `CommandSIEMAdapter` | any SIEM behind a shell command (`cmd:`) |
+| `parse_command_output`, `parse_json_line`, `parse_document`, `tail` | read a JSON list, a `rows` object or JSON lines |
 | `JsonlReplayAdapter` | offline SIEM over `events.jsonl` |
+| `describe_rows` | field, module and event-type inventory of a set of rows |
 | `MockSIEMAdapter` | canned rows for tests |
 | `Exclusion` | hide chosen event types from the auditor after the close |
-| `load_adapter` | turn `mock`, `jsonl:<path>` or `module:Class` into an adapter |
+| `load_adapter` | turn `mock`, `jsonl:<path>`, `cmd:<command>` or `module:Class` into an adapter |
 | `normalize` | accept a list or dict result and detect aggregates |
 | `AdapterError` | refused or failed query |
+
+#### Adapter check: `probe.py`
+
+| Function | Purpose |
+|---|---|
+| `probe` | read the schema, test the read-only guard, run the sample and contract example queries, collect problems |
+| `run_query`, `query_findings` | one guarded query that asks past the clock on purpose; errors, untimed rows, clamping |
+| `example_query` | the contract's filled-in `Example:` query |
+| `merge_facts`, `shared_keys`, `candidates` | fields and modules from the schema and the rows, and likely shared-key fields |
+| `draft_contract` | fill the contract template with those facts and leave the rest as `{{...}}` |
+| `clean_name`, `clean_names` | drop names that are too long or odd, because log values end up in a prompt |
+| `render` | text report |
 
 #### Offline query language: `query.py`
 
@@ -284,6 +358,8 @@ Run as `python3 -m harness <command>`.
 | `OpenAIClient` | the OpenAI API by default, or any compatible server (vLLM, llama.cpp, LiteLLM) |
 | `AnthropicClient` | Claude, through the SDK or plain HTTP |
 | `BedrockClient` | AWS Bedrock Converse |
+| `GeminiClient` | Gemini `generateContent` over plain HTTP; the key travels in a header |
+| `CliClient`, `cli_text`, `cli_json`, `cli_envelope`, `reply_schema` | a headless command-line model: prompt on stdin, plain text or a Claude Code result object on stdout |
 | `MockClient`, `mock_decision`, `mock_audit`, `mock_stage`, `tagged_json`, `result_rows`, `row_moment` | scripted fake model for tests, no judgement |
 | `resolve_spec`, `skeptic_spec`, `audit_spec`, `stage_spec`, `load_models_file`, `make_client` | turn `--model` into a client |
 | `parse_reply`, `reply_objects`, `reply_keys`, `reply_from_tool_args` | extract one JSON reply; conflicting verdicts are rejected |
@@ -313,7 +389,7 @@ Run as `python3 -m harness <command>`.
 
 | File | Function or class | Purpose |
 |---|---|---|
-| `clock.py` | `parse_time`, `parse_duration`, `resolve`, `iso`, `TimeSpecError` | all time handling, UTC |
+| `clock.py` | `parse_time`, `parse_duration`, `window_end`, `resolve`, `iso`, `TimeSpecError` | all time handling, UTC |
 | `frame.py` | `render`, `unframe` | safe, size-limited result text |
 | `miniyaml.py` | `load_file`, `loads`, `parse_block`, `parse_map`, `parse_list`, `scalar`, `split_inline`, `strip_comment`, `YamlError` | small YAML subset so there are no dependencies |
 

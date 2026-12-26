@@ -1,5 +1,5 @@
 {
- "_note": "Model profiles for --model. Secrets are never stored here: each profile names an environment variable or a file that holds the endpoint or key. provider is one of openai (any OpenAI-compatible /v1/chat/completions server: vLLM, llama.cpp, LiteLLM, OpenAI), anthropic (Claude API: the anthropic SDK if installed, else plain HTTP), bedrock (boto3 Converse), mock (offline, deterministic, not a model). reply_tool: offer one generic 'reply' tool so vLLM servers that run a native tool-call parser return the JSON reply in tool_calls instead of deleting it. max_tokens is the per-reply cap; a reply cut off by it counts as a runaway. skeptic_model (optional) names the profile that verifies this profile's closes under --verify skeptic; --skeptic-model overrides it, and with neither the investigator verifies its own closes in a fresh context. A verifier with reply_tool gets a 'decide' tool instead of 'reply'.",
+ "_note": "Model profiles for --model. Secrets are never stored here: each profile names an environment variable or a file that holds the endpoint or key. provider is one of openai (any OpenAI-compatible /v1/chat/completions server: vLLM, llama.cpp, LiteLLM, OpenAI), anthropic (Claude API: the anthropic SDK if installed, else plain HTTP), bedrock (boto3 Converse), gemini (Gemini API over plain HTTP; key from GEMINI_API_KEY or GOOGLE_API_KEY unless the profile names one; generation_config is merged into generationConfig), cli (a headless command-line model already logged in on this machine: command is a list or a string, the prompt goes to stdin, stdout is the reply; input_format json sends {system, messages, max_tokens} instead of text; isolated_cwd runs it in an empty temporary directory, so it reads no project instructions and no files of this repository by relative path; max_tokens cannot be enforced), mock (offline, deterministic, not a model). reply_tool: offer one generic 'reply' tool so vLLM servers that run a native tool-call parser return the JSON reply in tool_calls instead of deleting it; the cli provider appends the same schema to the prompt; anthropic, bedrock and gemini ignore it. max_tokens is the per-reply cap; a reply cut off by it counts as a runaway. skeptic_model (optional) names the profile that verifies this profile's closes under --verify skeptic; --skeptic-model overrides it, and with neither the investigator verifies its own closes in a fresh context. A verifier with reply_tool gets a 'decide' tool instead of 'reply'.",
  "mock": {"provider": "mock", "model": "gullible"},
  "mock-cautious": {"provider": "mock", "model": "cautious"},
  "mock-skeptic-confirm": {"provider": "mock", "model": "confirm"},
@@ -79,5 +79,25 @@
   "model": "REPLACE-with-a-model-or-inference-profile-id-from-aws-bedrock-list-inference-profiles",
   "region": "us-east-1",
   "max_tokens": 16000
+ },
+ "gemini": {
+  "provider": "gemini",
+  "model": "gemini-3.8-flash",
+  "max_tokens": 16000,
+  "timeout": 600
+ },
+ "claude-cli": {
+  "provider": "cli",
+  "model": "claude-cli",
+  "command": ["claude", "-p", "--output-format", "json", "--safe-mode", "--tools", "", "--strict-mcp-config", "--no-session-persistence"],
+  "isolated_cwd": true,
+  "timeout": 600
+ },
+ "codex-cli": {
+  "provider": "cli",
+  "model": "codex-cli",
+  "command": ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--color", "never", "-"],
+  "isolated_cwd": true,
+  "timeout": 600
  }
 }

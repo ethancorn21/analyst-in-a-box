@@ -1,19 +1,22 @@
 import argparse
+import concurrent.futures as futures
 import json
 import os
 import re
+import subprocess
 import sys
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-from . import audit, scorer
+from . import audit, probe, scorer
 from .adapter import AdapterError, load_adapter
-from .clock import iso, parse_time
+from .clock import iso, parse_duration, parse_time
 from .integrity import IntegrityConfigError, integrity_config
 from .models import BackendError, audit_spec, make_client, resolve_spec, skeptic_spec, stage_spec
 from .policy import PolicyConfigError, evaluate as evaluate_policy, ignored_keys, leaf_values, load_policy, policy_hash
 from .runner import as_of_for, load_alerts, read_jsonl, replay, select_split, sha256_text, strip_leaks
 from .skeptic import Skeptic, build_system as skeptic_system
+from .staged import StagedConfig, build_bench, replay_staged, triage_alert
 from .verify import MODES, Verifier
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -32,6 +35,9 @@ DEFAULT_JUDGE_PROMPT = os.path.join(ROOT, "prompts", "dossier-judge.md")
 DEFAULT_POLICY = first_existing("config/policy.local.yaml", "config/policy.yaml")
 DEFAULT_MODELS = first_existing("config/models.local.json", "config/models.json")
 DEFAULT_CONTRACT = os.path.join(ROOT, "config", "adapter_contract.md")
+CONTRACT_TEMPLATE = os.path.join(ROOT, "templates", "adapter-contract.template.md")
+HOOK_TIMEOUT = 60
+QUEUE_DELAY = timedelta(hours=6)
 
 
 class UsageError(Exception):
@@ -49,6 +55,21 @@ def options_from(pairs):
         except ValueError:
             out[key] = value
     return out
+
+
+def make_adapters_importable():
+    for path in (os.getcwd(), ROOT):
+        if path not in sys.path:
+            sys.path.insert(0, path)
+
+
+def require_contract(path):
+    if not os.path.exists(path):
+        raise UsageError(f"{path} does not exist: create it from templates/adapter-contract.template.md (AGENTS.md step 1) or pass --contract")
+
+
+def default_verify(args):
+    return args.verify or ("policy" if args.policy else "autonomous")
 
 
 def add_thresholds(parser):
@@ -73,15 +94,12 @@ def slug(text):
 
 
 def cmd_replay(args):
-    for path in (cwd for cwd in (os.getcwd(), ROOT) if cwd not in sys.path):
-        sys.path.insert(0, path)
-    if not os.path.exists(args.contract):
-        raise UsageError(f"{args.contract} does not exist: create it from templates/adapter-contract.template.md (AGENTS.md step 1) or pass --contract")
+    make_adapters_importable()
+    require_contract(args.contract)
     alerts, stripped = load_alerts(args.alerts, args.strip_field)
     if stripped:
         print(f"anti-leakage: stripped {sum(stripped.values())} field(s) from alerts: {', '.join(f'{k} x{v}' for k, v in sorted(stripped.items()))}", file=sys.stderr)
-    if args.verify is None:
-        args.verify = "policy" if args.policy else "autonomous"
+    args.verify = default_verify(args)
     if args.audit_rate is not None:
         audit.sample_size(args.audit_rate, 0)
         audit.parse_duration(args.audit_delay)
@@ -132,17 +150,167 @@ def cmd_replay(args):
     return code
 
 
-def run_staged(args, spec, alerts, adapter, verifier, out_dir, meta_extra, progress):
-    from .staged import StagedConfig, replay_staged
+def staged_parts(args, spec):
     for flag in ("max_investigator_turns", "followup_turns", "max_evidence_rounds"):
         if getattr(args, flag) < 1:
             raise UsageError(f"--{flag.replace('_', '-')} must be >= 1")
-    judge_base = resolve_spec(args.judge_model, args.models, {"base_url": args.base_url, "max_tokens": args.max_tokens}) if args.judge_model else spec
-    investigator = make_client(stage_spec(spec, "investigate"))
-    judge = make_client(stage_spec(judge_base, "judge"))
+    judge_base = spec
+    if args.judge_model:
+        judge_base = resolve_spec(args.judge_model, args.models, {"max_tokens": args.max_tokens})
+        if args.base_url and judge_base["provider"] == spec["provider"]:
+            judge_base["base_url"] = args.base_url
     config = StagedConfig(args.max_investigator_turns, args.followup_turns, args.max_evidence_rounds, args.window, args.max_tokens)
+    return make_client(stage_spec(spec, "investigate")), make_client(stage_spec(judge_base, "judge")), config
+
+
+def run_staged(args, spec, alerts, adapter, verifier, out_dir, meta_extra, progress):
+    investigator, judge, config = staged_parts(args, spec)
     return replay_staged(alerts, adapter, investigator, judge, args.investigator_prompt, args.judge_prompt, args.contract, verifier, out_dir,
                          config, args.workers, {**meta_extra, "engine": "staged"}, progress)
+
+
+def note(message):
+    print(message, file=sys.stderr)
+
+
+def json_or_none(text):
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+def alerts_in(text):
+    if not text.strip():
+        raise UsageError("no alerts: the input is empty")
+    whole = json_or_none(text)
+    if whole is not None:
+        found = whole if isinstance(whole, list) else [whole]
+        if not found:
+            raise UsageError("no alerts: the input is an empty list")
+        return found
+    lines = [line for line in text.split("\n") if line.strip()]
+    parsed = [json_or_none(line) for line in lines]
+    return parsed if any(isinstance(alert, dict) for alert in parsed) else [None]
+
+
+def read_triage_input(args):
+    path = args.alert or args.alerts
+    if path == "-":
+        return alerts_in(sys.stdin.read())
+    with open(path, encoding="utf-8-sig") as handle:
+        return alerts_in(handle.read())
+
+
+def append_line(path, record):
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, default=str) + "\n")
+
+
+def check_appendable(path):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "a", encoding="utf-8"):
+        pass
+
+
+def open_trace(trace_dir, meta):
+    meta_path = os.path.join(trace_dir, "run_meta.json")
+    if os.path.exists(meta_path):
+        with open(meta_path, encoding="utf-8") as handle:
+            if not json.load(handle).get("live"):
+                raise UsageError(f"{trace_dir} holds a replay run; pass another --trace-dir")
+    check_appendable(os.path.join(trace_dir, "cases.jsonl"))
+    with open(meta_path, "w", encoding="utf-8") as handle:
+        json.dump(meta, handle, indent=1, default=str)
+
+
+def queue_record(case, decision):
+    return {**case, "decision": decision, "audit_due": iso(parse_time(case["as_of"]) + QUEUE_DELAY)}
+
+
+def run_hook(command, decision):
+    done = subprocess.run(command, shell=True, input=json.dumps(decision, default=str) + "\n", capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=HOOK_TIMEOUT)
+    if done.stdout.strip():
+        note(f"--on-decision {decision['alert_id']}: {done.stdout.strip()}")
+    if done.returncode:
+        raise RuntimeError(f"exited with status {done.returncode}: {done.stderr.strip()[-500:]}")
+
+
+def attempt(label, action, *values):
+    try:
+        action(*values)
+    except Exception as error:
+        note(f"warning: {label} failed: {type(error).__name__}: {error}")
+
+
+def deliver(args, decision, case):
+    print(json.dumps(decision, default=str), flush=True)
+    if args.trace_dir and case is not None:
+        attempt("--trace-dir", append_line, os.path.join(args.trace_dir, "cases.jsonl"), case)
+    if args.audit_queue and decision["audit_eligible"]:
+        attempt("--audit-queue", lambda: append_line(args.audit_queue, queue_record(case, decision)))
+    if args.on_decision:
+        attempt("--on-decision", run_hook, args.on_decision, decision)
+
+
+def cleaned(alert):
+    if not isinstance(alert, dict):
+        return alert
+    clean, removed = strip_leaks(alert)
+    if removed:
+        note(f"{alert.get('alert_id')}: dropped disposition field(s) before triage: {', '.join(sorted(removed))}")
+    return clean
+
+
+def cmd_triage(args):
+    make_adapters_importable()
+    require_contract(args.contract)
+    args.verify = default_verify(args)
+    if args.window.strip().lower() != "now":
+        parse_duration(args.window)
+    if args.workers < 1:
+        raise UsageError("--workers must be >= 1")
+    spec = resolve_spec(args.model, args.models, {"base_url": args.base_url, "max_tokens": args.max_tokens})
+    verifier, extra = build_verifier(args, spec)
+    investigator, judge, config = staged_parts(args, spec)
+    adapter = load_adapter(args.adapter, options_from(args.adapter_opt))
+    bench = build_bench(adapter, investigator, judge, args.investigator_prompt, args.judge_prompt, args.contract, verifier, config)
+    alerts = read_triage_input(args)
+    if "mock" in (investigator.spec["provider"], judge.spec["provider"]):
+        note("warning: the mock model is a test stand-in with no judgement; do not act on its decisions (pass --model)")
+    if args.trace_dir:
+        open_trace(args.trace_dir, {**bench.meta, "live": True, "adapter_spec": args.adapter, "command": " ".join(sys.argv), **extra})
+    if args.audit_queue:
+        check_appendable(args.audit_queue)
+    with futures.ThreadPoolExecutor(args.workers) as pool:
+        for job in futures.as_completed([pool.submit(triage_alert, cleaned(alert), bench) for alert in alerts]):
+            deliver(args, *job.result())
+    return 0
+
+
+def read_optional(path):
+    if not path:
+        return None
+    with open(path, encoding="utf-8") as handle:
+        return handle.read()
+
+
+def cmd_probe(args):
+    make_adapters_importable()
+    target = args.write_contract
+    if target and os.path.exists(target) and not args.force:
+        raise UsageError(f"{target} already exists; pass --force or another path")
+    contract = read_optional(args.contract)
+    adapter = load_adapter(args.adapter, options_from(args.adapter_opt))
+    report = probe.probe(adapter, contract, args.sample_query, args.window)
+    if target:
+        os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(probe.draft_contract(read_optional(CONTRACT_TEMPLATE), report))
+        report["contract_written"] = target
+    print(json.dumps(report, indent=1, default=str) if args.json else probe.render(report))
+    return 0 if report["ok"] else 1
 
 
 def split_list(text):
@@ -174,8 +342,7 @@ def emit_audit(audit_dir, cases, records, meta, truth, write=True, fmt="text"):
 
 
 def cmd_audit(args):
-    for path in (cwd for cwd in (os.getcwd(), ROOT) if cwd not in sys.path):
-        sys.path.insert(0, path)
+    make_adapters_importable()
     cases, meta = scorer.load_run(args.run_dir)
     contract = args.contract or (meta.get("contract") or {}).get("path") or DEFAULT_CONTRACT
     if not os.path.exists(contract):
@@ -488,13 +655,14 @@ def cmd_validate(args):
 
 
 def cmd_schema(args):
-    for path in (os.getcwd(), ROOT):
-        if path not in sys.path:
-            sys.path.insert(0, path)
+    make_adapters_importable()
     adapter = load_adapter(args.adapter, options_from(args.adapter_opt))
     schema = adapter.discover_schema()
     print(json.dumps(schema, indent=1, default=str) if schema is not None else f"{type(adapter).__name__} does not implement discover_schema()")
     return 0
+
+
+ADAPTER_HELP = "mock | jsonl:<events.jsonl> | cmd:<shell command> | <module>:<Class>"
 
 
 def build_parser():
@@ -506,26 +674,43 @@ def build_parser():
         p.add_argument("--human-minutes", type=float, default=15)
         add_thresholds(p)
 
+    def siem(p):
+        p.add_argument("--adapter", required=True, help=ADAPTER_HELP)
+        p.add_argument("--adapter-opt", action="append", help="key=value passed to the adapter constructor (repeatable)")
+
+    def verification(p):
+        p.add_argument("--verify", choices=MODES, default=None,
+                       help="autonomous (default): trust the investigator, integrity check only; pair it with the delayed audit (--audit-rate or the audit command). "
+                            "policy: integrity plus --policy guardrails (the default when --policy is given); skeptic: an inline verifier agent must confirm every close")
+        p.add_argument("--skeptic-model", help="profile or provider:model for the verifier; default the profile's skeptic_model, else --model")
+        p.add_argument("--skeptic-prompt", default=DEFAULT_SKEPTIC_PROMPT)
+        p.add_argument("--skeptic-max-tokens", type=int)
+        p.add_argument("--max-followups", type=int, default=1, help="verifier follow-up questions per alert (each adds up to 3 investigator replies)")
+        p.add_argument("--policy", help="org guardrails YAML (config/policy.yaml); used by --verify policy, optional with skeptic")
+        p.add_argument("--min-successful-queries", type=int, help="integrity: successful queries a close needs (default 1)")
+
+    def investigator_model(p):
+        p.add_argument("--model", default="mock", help="profile in --models, or provider:model (openai, anthropic, bedrock, gemini, cli, mock)")
+        p.add_argument("--models", default=DEFAULT_MODELS)
+        p.add_argument("--base-url")
+        p.add_argument("--max-tokens", type=int)
+
+    def staged_engine(p):
+        p.add_argument("--judge-model", help="staged: profile or provider:model for the judge; default --model")
+        p.add_argument("--investigator-prompt", default=DEFAULT_INVESTIGATOR_PROMPT)
+        p.add_argument("--judge-prompt", default=DEFAULT_JUDGE_PROMPT)
+        p.add_argument("--max-investigator-turns", type=int, default=10, help="staged: investigator replies before the first judgement (default 10)")
+        p.add_argument("--followup-turns", type=int, default=4, help="staged: investigator replies per follow-up search (default 4)")
+        p.add_argument("--max-evidence-rounds", type=int, default=2, help="staged: judge rounds; each but the last may send missing evidence back to the investigator (default 2)")
+
     p = sub.add_parser("replay", help="investigate every alert and record the trace")
     p.add_argument("--alerts", required=True)
     p.add_argument("--truth")
-    p.add_argument("--adapter", required=True, help="mock | jsonl:<events.jsonl> | <module>:<Class>")
-    p.add_argument("--adapter-opt", action="append", help="key=value passed to the adapter constructor (repeatable)")
+    siem(p)
     p.add_argument("--contract", default=DEFAULT_CONTRACT, help="default config/adapter_contract.md")
     p.add_argument("--prompt", default=DEFAULT_PROMPT)
-    p.add_argument("--verify", choices=MODES, default=None,
-                   help="autonomous (default): trust the investigator, integrity check only; pair it with the delayed audit (--audit-rate or the audit command). "
-                        "policy: integrity plus --policy guardrails (the default when --policy is given); skeptic: an inline verifier agent must confirm every close")
-    p.add_argument("--skeptic-model", help="profile or provider:model for the verifier; default the profile's skeptic_model, else --model")
-    p.add_argument("--skeptic-prompt", default=DEFAULT_SKEPTIC_PROMPT)
-    p.add_argument("--skeptic-max-tokens", type=int)
-    p.add_argument("--max-followups", type=int, default=1, help="verifier follow-up questions per alert (each adds up to 3 investigator replies)")
-    p.add_argument("--policy", help="org guardrails YAML (config/policy.yaml); used by --verify policy, optional with skeptic")
-    p.add_argument("--min-successful-queries", type=int, help="integrity: successful queries a close needs (default 1)")
-    p.add_argument("--model", default="mock", help="profile in --models, or provider:model (openai, anthropic, bedrock, mock)")
-    p.add_argument("--models", default=DEFAULT_MODELS)
-    p.add_argument("--base-url")
-    p.add_argument("--max-tokens", type=int)
+    verification(p)
+    investigator_model(p)
     p.add_argument("--max-turns", type=int, default=24, help="anti-loop ceiling on agent replies including verdict (default 24)")
     p.add_argument("--window", default="90m", help="as_of = alert time + window")
     p.add_argument("--workers", type=int, default=4)
@@ -549,12 +734,7 @@ def build_parser():
     p.add_argument("--audit-exclude-field", default=audit.DEFAULT_EXCLUDE_FIELD)
     p.add_argument("--engine", choices=["react", "staged"], default="react",
                    help="react (default): one investigator agent in a query loop. staged: an evidence investigator searches the SIEM, then a clean-context 4-way judge decides from the dossier")
-    p.add_argument("--judge-model", help="staged: profile or provider:model for the judge; default --model")
-    p.add_argument("--investigator-prompt", default=DEFAULT_INVESTIGATOR_PROMPT)
-    p.add_argument("--judge-prompt", default=DEFAULT_JUDGE_PROMPT)
-    p.add_argument("--max-investigator-turns", type=int, default=10, help="staged: investigator replies before the first judgement (default 10)")
-    p.add_argument("--followup-turns", type=int, default=4, help="staged: investigator replies per follow-up search (default 4)")
-    p.add_argument("--max-evidence-rounds", type=int, default=2, help="staged: judge rounds; each but the last may send missing evidence back to the investigator (default 2)")
+    staged_engine(p)
     scoring(p)
     p.set_defaults(func=cmd_replay)
 
@@ -621,9 +801,34 @@ def build_parser():
     p.set_defaults(func=cmd_validate)
 
     p = sub.add_parser("schema", help="print what an adapter can discover about its data")
-    p.add_argument("--adapter", required=True)
-    p.add_argument("--adapter-opt", action="append")
+    siem(p)
     p.set_defaults(func=cmd_schema)
+
+    p = sub.add_parser("probe", help="check that an adapter works, and draft its contract")
+    siem(p)
+    p.add_argument("--contract", help="also run this contract's Example query")
+    p.add_argument("--sample-query", help="a read-only query to run over the window, to see real rows")
+    p.add_argument("--window", default="24h", help="look back this far from now (default 24h)")
+    p.add_argument("--write-contract", help="write a draft contract, schema facts only, to this path")
+    p.add_argument("--force", action="store_true", help="overwrite an existing --write-contract file")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_probe)
+
+    p = sub.add_parser("triage", help="decide live alerts and print one Decision JSON per alert")
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--alert", help="one alert as JSON, or - for JSON or JSONL on stdin")
+    source.add_argument("--alerts", help="a JSONL file of alerts")
+    siem(p)
+    p.add_argument("--contract", default=DEFAULT_CONTRACT, help="default config/adapter_contract.md")
+    verification(p)
+    investigator_model(p)
+    staged_engine(p)
+    p.add_argument("--window", default="now", help='investigation clock: "now" (default), or alert time + a duration such as 90m')
+    p.add_argument("--workers", type=int, default=4, help="alerts triaged at once (default 4)")
+    p.add_argument("--trace-dir", help="append full traces here; the audit and show commands read this directory")
+    p.add_argument("--audit-queue", help="append auto-closed cases to this JSONL file for a delayed audit")
+    p.add_argument("--on-decision", help="shell command run once per decision, with the Decision JSON on stdin")
+    p.set_defaults(func=cmd_triage)
     return parser
 
 

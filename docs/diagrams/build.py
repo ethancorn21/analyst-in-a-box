@@ -216,8 +216,8 @@ def delayed_audit():
 
 TIERS = (
     ("what you run", (("__main__", "the commands", "you type"),)),
-    ("ways to run", (("staged", "not in this", "design"), ("audit", "second look at", "closed alerts"),
-                     ("scorer", "grades the", "results"))),
+    ("ways to run", (("staged", "investigator", "and judge"), ("audit", "second look at", "closed alerts"),
+                     ("scorer", "grades the", "results"), ("probe", "checks your", "connector"))),
     ("evidence", (("dossier", "collects search", "results"),)),
     ("main analyst", (("runner", "the default", "AI analyst"),)),
     ("checks, SIEM", (("verify", "runs the", "close checks"), ("skeptic", "second AI", "reviewer"), ("adapter", "connects to", "your SIEM"))),

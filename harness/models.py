@@ -2,6 +2,9 @@ import http.client
 import json
 import os
 import re
+import shlex
+import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -10,6 +13,16 @@ from datetime import datetime, timedelta
 from .miniyaml import load_file
 
 OPENAI_BASE_URL = "https://api.openai.com"
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+GEMINI_KEY_VARIABLES = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
+GEMINI_CUT_OFF = ("MAX_TOKENS", "CONTINUATION")
+GEMINI_COMPLETE = ("STOP", "FINISH_REASON_UNSPECIFIED", None)
+CLI_TIMEOUT = 600
+CLI_ERROR_CHARS = 500
+CLI_INPUT_FORMATS = ("text", "json")
+CLI_TAG = re.compile(r"<(?=/?(?:system_instructions|turn|reply_schema)\b)", re.I)
+ESCAPED_BRACKET = r"\\u003c"
+CLI_INSTRUCTION = "Continue the conversation: write the next assistant turn, following system_instructions. Print only that reply, with no commentary, and use no tools."
 RETRY_STATUS = (408, 429, 500, 502, 503, 504, 529)
 REPLY_TOOL = {
     "type": "function",
@@ -381,6 +394,145 @@ class BedrockClient(ModelClient):
         return {"text": text, "tokens_in": usage.get("inputTokens", 0), "tokens_out": usage.get("outputTokens", 0), "finish": stop}
 
 
+class GeminiClient(ModelClient):
+    def api_key(self, hosted):
+        key = read_secret(self.spec, "api_key_env", "api_key_file")
+        names_own_key = self.spec.get("api_key_env") or self.spec.get("api_key_file")
+        if not key and (hosted or not names_own_key):
+            key = next((os.environ[name].strip() for name in GEMINI_KEY_VARIABLES if os.environ.get(name)), None)
+        if hosted and not key:
+            raise BackendError("gemini provider needs GEMINI_API_KEY or GOOGLE_API_KEY (or api_key_env / api_key_file)")
+        return key
+
+    def call(self, system, messages, max_tokens):
+        config = {"maxOutputTokens": max_tokens}
+        if self.spec.get("temperature") is not None:
+            config["temperature"] = self.spec["temperature"]
+        body = {
+            "systemInstruction": {"parts": [{"text": system}]},
+            "contents": [{"role": "model" if m["role"] == "assistant" else "user", "parts": [{"text": m["content"]}]} for m in messages],
+            "generationConfig": {**config, **(self.spec.get("generation_config") or {})},
+        }
+        base = (self.spec.get("base_url") or GEMINI_BASE_URL).rstrip("/")
+        key = self.api_key(hosted=base == GEMINI_BASE_URL)
+        model = self.spec["model"].removeprefix("models/")
+        data = post_json(f"{base}/models/{model}:generateContent", body, {"x-goog-api-key": key} if key else {}, self.spec.get("timeout", 600))
+        return self.read(data, body["generationConfig"]["maxOutputTokens"])
+
+    def read(self, data, max_tokens):
+        if not isinstance(data, dict):
+            raise BackendError(f"malformed response: {json.dumps(data)[:300]}")
+        blocked = (data.get("promptFeedback") or {}).get("blockReason")
+        if blocked:
+            raise BackendError(f"gemini blocked the prompt (blockReason={blocked})")
+        try:
+            candidate = data["candidates"][0]
+            parts = (candidate.get("content") or {}).get("parts") or []
+            text = "".join(part.get("text") or "" for part in parts if not part.get("thought"))
+        except (KeyError, IndexError, TypeError, AttributeError):
+            raise BackendError(f"malformed response: {json.dumps(data)[:300]}")
+        finish = candidate.get("finishReason")
+        usage = data.get("usageMetadata") or {}
+        tokens_out = (usage.get("candidatesTokenCount") or 0) + (usage.get("thoughtsTokenCount") or 0)
+        if finish in GEMINI_CUT_OFF:
+            if parse_reply(text, reply_keys(self.spec)) is None:
+                raise Runaway(f"max_tokens={max_tokens} reached before a complete reply (finishReason={finish})", tokens_out)
+        elif finish not in GEMINI_COMPLETE:
+            raise BackendError(f"gemini stopped the reply: finishReason={finish}")
+        return {"text": text, "tokens_in": usage.get("promptTokenCount") or 0, "tokens_out": tokens_out, "finish": finish}
+
+
+def reply_schema(spec):
+    if not spec.get("reply_tool"):
+        return None
+    return TOOLS.get(spec["reply_tool"], REPLY_TOOL)["function"]["parameters"]
+
+
+def cli_text(system, messages, schema=None):
+    parts = [f"<system_instructions>\n{CLI_TAG.sub(ESCAPED_BRACKET, system)}\n</system_instructions>"]
+    parts += [f'<turn role="{m["role"]}">\n{CLI_TAG.sub(ESCAPED_BRACKET, m["content"])}\n</turn>' for m in messages]
+    if schema:
+        parts.append(f"<reply_schema>\n{json.dumps(schema)}\n</reply_schema>")
+    return "\n\n".join(parts + [CLI_INSTRUCTION]) + "\n"
+
+
+def cli_json(system, messages, max_tokens, schema=None):
+    payload = {"system": system, "messages": messages, "max_tokens": max_tokens}
+    return json.dumps({**payload, "reply_schema": schema} if schema else payload)
+
+
+def cli_envelope(stdout):
+    try:
+        found = json.loads(stdout)
+    except ValueError:
+        return None
+    if isinstance(found, list):
+        found = next((item for item in reversed(found) if isinstance(item, dict) and item.get("type") == "result"), None)
+    if not isinstance(found, dict) or any(key in found for key in STAGE_KEYS):
+        return None
+    return found if found.get("type") == "result" or "result" in found else None
+
+
+class CliClient(ModelClient):
+    def command(self):
+        command = self.spec["command"]
+        try:
+            argv = shlex.split(command) if isinstance(command, str) else [os.path.expanduser(str(part)) for part in command]
+        except ValueError as error:
+            raise BackendError(f"cli provider: cannot read command {command!r}: {error}")
+        if not argv:
+            raise BackendError("cli provider: the command is empty")
+        return argv
+
+    def stdin(self, system, messages, max_tokens):
+        shape = self.spec.get("input_format") or "text"
+        if shape not in CLI_INPUT_FORMATS:
+            raise BackendError(f"cli provider: input_format {shape!r}: one of {', '.join(CLI_INPUT_FORMATS)}")
+        schema = reply_schema(self.spec)
+        return cli_json(system, messages, max_tokens, schema) if shape == "json" else cli_text(system, messages, schema)
+
+    def run(self, argv, text, cwd=None):
+        timeout = self.spec.get("timeout", CLI_TIMEOUT)
+        try:
+            return subprocess.run(argv, input=text, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, cwd=cwd)
+        except FileNotFoundError:
+            raise BackendError(f"{argv[0]}: command not found")
+        except subprocess.TimeoutExpired:
+            raise BackendError(f"{argv[0]}: timed out after {timeout} s")
+        except (OSError, ValueError) as error:
+            raise BackendError(f"{argv[0]}: could not run: {error}")
+
+    def call(self, system, messages, max_tokens):
+        argv, text = self.command(), self.stdin(system, messages, max_tokens)
+        if self.spec.get("isolated_cwd"):
+            with tempfile.TemporaryDirectory(prefix="analyst-cli-") as empty:
+                done = self.run(argv, text, empty)
+        else:
+            done = self.run(argv, text)
+        return self.read(argv[0], done)
+
+    def read(self, program, done):
+        envelope = cli_envelope(done.stdout)
+        said = (envelope or {}).get("result")
+        if done.returncode:
+            detail = (said if isinstance(said, str) else "") or done.stderr.strip() or done.stdout.strip() or "no output"
+            raise BackendError(f"{program}: exited with status {done.returncode}: {detail[-CLI_ERROR_CHARS:]}")
+        if envelope is None:
+            if not done.stdout.strip():
+                raise BackendError(f"{program}: printed no reply: {done.stderr.strip()[-CLI_ERROR_CHARS:] or 'no output'}")
+            return {"text": done.stdout.strip(), "tokens_in": 0, "tokens_out": 0, "finish": None}
+        if envelope.get("is_error") or not said:
+            raise BackendError(f"{program}: reported an error: {str(said or envelope.get('subtype') or 'no result')[-CLI_ERROR_CHARS:]}")
+        reply = said if isinstance(said, str) else json.dumps(said)
+        usage = envelope.get("usage") if isinstance(envelope.get("usage"), dict) else {}
+        stop = envelope.get("stop_reason")
+        tokens_out = usage.get("output_tokens") or 0
+        if stop == "max_tokens" and parse_reply(reply, reply_keys(self.spec)) is None:
+            raise Runaway(f"{program}: output cap reached before a complete reply (stop_reason=max_tokens)", tokens_out)
+        tokens_in = sum(usage.get(key) or 0 for key in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+        return {"text": reply, "tokens_in": tokens_in, "tokens_out": tokens_out, "finish": stop}
+
+
 def tagged_json(text, tag):
     match = re.search(rf"<{tag}>\s*(.*?)\s*</{tag}>", text or "", re.S)
     if not match:
@@ -531,7 +683,7 @@ class MockClient(ModelClient):
         return {"text": text, "tokens_in": tokens_in, "tokens_out": estimate_tokens(text), "finish": "stop"}
 
 
-PROVIDERS = {"openai": OpenAIClient, "anthropic": AnthropicClient, "bedrock": BedrockClient, "mock": MockClient}
+PROVIDERS = {"openai": OpenAIClient, "anthropic": AnthropicClient, "bedrock": BedrockClient, "gemini": GeminiClient, "cli": CliClient, "mock": MockClient}
 
 
 def load_models_file(path):
@@ -556,6 +708,11 @@ def resolve_spec(name, models_path=None, overrides=None):
     spec.setdefault("name", name)
     if spec.get("provider") not in PROVIDERS:
         raise BackendError(f"model {name!r}: unknown provider {spec.get('provider')!r}; one of {', '.join(PROVIDERS)}")
+    if spec["provider"] == "cli":
+        spec["command"] = spec.get("command") or spec.get("model")
+        if not spec["command"]:
+            raise BackendError(f"model {name!r}: the cli provider needs a command")
+        spec["model"] = spec.get("model") or name
     if not spec.get("model"):
         raise BackendError(f"model {name!r}: no model id")
     return spec

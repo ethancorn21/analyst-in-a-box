@@ -21,7 +21,7 @@ python3 -m harness replay --alerts examples/sample_historical/alerts.jsonl --tru
   --model mock --out runs/selfcheck --force --audit-rate 1.0
 ```
 
-Expect 160 tests passing. Then the replay closes 6/6 alerts and misses the 3 attacks. The audit then reopens those 3 (`reopen_saves 3`, `reopen_false_alarms 0`, `triage + audit: missed 0/3`). That is the plumbing, not judgement. The mock investigator closes everything, and the mock auditor reopens any close with a follow-on action on the alert's entities. There is no deterministic gate; only a real model can judge.
+Expect 295 tests passing. Then the replay closes 6/6 alerts and misses the 3 attacks. The audit then reopens those 3 (`reopen_saves 3`, `reopen_false_alarms 0`, `triage + audit: missed 0/3`). That is the plumbing, not judgement. The mock investigator closes everything, and the mock auditor reopens any close with a follow-on action on the alert's entities. There is no deterministic gate; only a real model can judge.
 
 ## Step 1: Discover the environment and write the adapter contract
 
@@ -100,11 +100,15 @@ class MySIEM(SIEMAdapter):
 - Keep each row's timestamp field (`@timestamp`, `_time`, `TimeGenerated`, ...) so the base class can drop rows after `as_of`.
 - Read credentials from environment variables. Never put them in files under this repo.
 
-Probe it:
+No Python needed if you already have a query command: `--adapter 'cmd:./query_siem.sh'` runs it for each search, with `{"expr", "start", "end", "limit"}` on stdin (also `SIEM_QUERY`, `SIEM_START`, `SIEM_END`, `SIEM_LIMIT`) and JSON rows on stdout. Treat the query as data: quote `"$SIEM_QUERY"`, never `eval` it. Exit non-zero on failure and print `[]` for no rows.
+
+Probe it, with a query that returns raw records (not an aggregate) so the timestamps are checked too:
 
 ```bash
-python3 -m harness schema --adapter adapters.my_siem:MySIEM --adapter-opt base_url=https://...
+python3 -m harness probe --adapter adapters.my_siem:MySIEM --adapter-opt base_url=https://... --contract config/adapter_contract.md --sample-query '<a read-only query>'
 ```
+
+Fix every `PROBLEM` line before you replay. `--write-contract <path>` drafts a contract from what the probe found; check every candidate field in it.
 
 ## Step 4: Run a shadow replay
 

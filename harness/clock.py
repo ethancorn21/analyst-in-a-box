@@ -46,6 +46,12 @@ def parse_duration(value):
     return timedelta(seconds=-seconds if match.group(1) == "-" else seconds)
 
 
+def window_end(alert_time, window, now=None):
+    if str(window).strip().lower() == "now":
+        return max(alert_time, now or datetime.now(timezone.utc))
+    return alert_time + parse_duration(window)
+
+
 def resolve(spec, alert_time, as_of):
     text = str(spec if spec is not None else "").strip().lower()
     if text in ("", "now"):

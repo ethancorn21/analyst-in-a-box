@@ -8,6 +8,15 @@ The harness hands each historical alert to an agent that investigates it by writ
 
 Point a work agent at [`AGENTS.md`](AGENTS.md) to run it in a new environment.
 
+**This is not an app.** No server, no database, no UI, no connector catalogue: only the translation layer between any log tool and any model.
+
+```bash
+python3 -m harness probe --adapter 'cmd:./query_siem.sh' --sample-query '<a read-only query>' --write-contract config/adapter_contract.md
+cat alert.json | python3 -m harness triage --alert - --adapter 'cmd:./query_siem.sh' --model gemini --judge-model claude-cli
+```
+
+`cmd:` runs your own command for each search (JSON on stdin, rows on stdout), `probe` checks it and drafts the contract, and `triage` prints one Decision JSON per live alert (`auto_close`, `escalate_tp` or `escalate_human`; every failure is `escalate_human`). Details: [`docs/architecture.md`](docs/architecture.md#5-the-translation-layer). Measure with `replay` on your own resolved alerts before you act on a live `auto_close`.
+
 ## How it works
 
 ![Alert lifecycle](assets/alert-lifecycle.svg)
@@ -100,6 +109,8 @@ audit <run> --model claude          # local triage, frontier model for the delay
 --verify skeptic --skeptic-model claude  # opt-in inline verifier for every close
 --model openai:<model> --base-url http://host:8000
 --model claude                      # Anthropic API (anthropic SDK if installed, else HTTP + ANTHROPIC_API_KEY)
+--model gemini                      # Gemini API (GEMINI_API_KEY or GOOGLE_API_KEY)
+--model claude-cli                  # a signed-in Claude Code CLI, no tools; codex-cli and cli:<command> work the same way
 --model bedrock-claude              # boto3 Bedrock Converse; set the model ID in config/models.local.json
 ```
 
@@ -162,7 +173,7 @@ Breakdowns by `module`, `source`, `rule_id`, `severity` and truth `variant`. Thr
 - **Autonomous triage + delayed audit (qwen4 for both passes, 510 live alerts on 4 suites):** autonomous triage auto-closed 73.1% of benign alerts (274/375) and missed 8/135 attacks. The legacy 13-rule gate scored 63.2% and 1/135. The +6 h audit reopened all 4 attacks whose malicious step happened after the triage clock (`own_home_oauth_grab`), with 0 false alarms on 64 audited benign closes. It caught 0 of 4 attacks the investigator had misjudged on evidence it could already see, which is why the auditor should be a different model family. Net as run: 4/135 missed at 73.1% auto-close. The opt-in same-model inline skeptic (`--verify skeptic`) was measured live on the same 510 alerts: 7/135 missed at 62.7% auto-close and p50 10.2 s per alert, so it cost the legacy gate's throughput without its safety. Details, Wilson CIs and caveats: [`benchmarks/BENCHMARK_REPORT.md`](benchmarks/BENCHMARK_REPORT.md#agent-first--delayed-deep-re-audit-2026-12-22).
 - **Earlier gated stacks:** the deterministic-gate history (paired suites, gate ablations, the 1,000-alert stress test) is kept in the same report.
 - **Not yet measured on live production telemetry:** All benchmarks so far are on synthetic 5-module corpora and `soclab` identity/M365 suites. Real false-veto and miss rates must be measured against your own historical detections using `AGENTS.md`.
-- **Backends & templates:** The Anthropic and Bedrock providers are tested against mock servers / fake `boto3`, not live cloud endpoints. The SIEM adapters in `adapters/template_siem.py` are starting points.
+- **Backends & templates:** The Anthropic, Bedrock and Gemini providers are tested against mock servers / fake `boto3`, and the `cli` provider against stand-in commands, not live endpoints. The SIEM adapters in `adapters/template_siem.py` are starting points.
 
 ## Layout
 
@@ -181,5 +192,5 @@ adapters/template_siem.py          LogScale / Splunk / Sentinel / Elastic starti
 benchmarks/                        5-module generator, soclab importer, and BENCHMARK_REPORT.md
 examples/sample_historical/        6-alert, 3-module sample with its contract and an example policy
 examples/crowdstrike-mixed-contract.md
-tests/                             160-test stdlib unittest suite (pytest also collects it)
+tests/                             295-test stdlib unittest suite (pytest also collects it)
 ```
