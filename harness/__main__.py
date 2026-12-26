@@ -10,7 +10,7 @@ from . import audit, scorer
 from .adapter import AdapterError, load_adapter
 from .clock import iso, parse_time
 from .integrity import IntegrityConfigError, integrity_config
-from .models import BackendError, audit_spec, make_client, resolve_spec, skeptic_spec
+from .models import BackendError, audit_spec, make_client, resolve_spec, skeptic_spec, stage_spec
 from .policy import PolicyConfigError, evaluate as evaluate_policy, ignored_keys, leaf_values, load_policy, policy_hash
 from .runner import as_of_for, load_alerts, read_jsonl, replay, select_split, sha256_text, strip_leaks
 from .skeptic import Skeptic, build_system as skeptic_system
@@ -27,6 +27,8 @@ def first_existing(*names):
 DEFAULT_PROMPT = os.path.join(ROOT, "prompts", "universal-analyst.md")
 DEFAULT_SKEPTIC_PROMPT = os.path.join(ROOT, "prompts", "skeptic-verifier.md")
 DEFAULT_AUDIT_PROMPT = os.path.join(ROOT, "prompts", "delayed-audit.md")
+DEFAULT_INVESTIGATOR_PROMPT = os.path.join(ROOT, "prompts", "evidence-investigator.md")
+DEFAULT_JUDGE_PROMPT = os.path.join(ROOT, "prompts", "dossier-judge.md")
 DEFAULT_POLICY = first_existing("config/policy.local.yaml", "config/policy.yaml")
 DEFAULT_MODELS = first_existing("config/models.local.json", "config/models.json")
 DEFAULT_CONTRACT = os.path.join(ROOT, "config", "adapter_contract.md")
@@ -104,14 +106,19 @@ def cmd_replay(args):
         state = case["verification"]
         rounds = "".join(f" skeptic:{r['decision']}" for r in state["skeptic"])
         mark = f" veto:{state['veto_by']}" if state["vetoed"] else ""
-        print(f"[{done}/{total}] {case['alert_id']} {case['module']}: model={case['model_verdict']}{rounds} -> {case['outcome']}{mark}"
+        staged = case.get("staged") or {}
+        judged = f" judge={staged.get('judge_verdict')} rounds={staged.get('evidence_rounds')} investigator-err={staged.get('investigator_errors')}" if staged else ""
+        print(f"[{done}/{total}] {case['alert_id']} {case['module']}: model={case['model_verdict']}{judged}{rounds} -> {case['outcome']}{mark}"
               f"{' (' + case['error_kind'] + ')' if case['error_kind'] else ''}", file=sys.stderr)
 
     meta_extra = {"alerts_path": os.path.abspath(args.alerts), "truth_path": os.path.abspath(args.truth) if args.truth else None,
                   "adapter_spec": args.adapter, "split": args.split, "holdout_frac": args.holdout_frac, "salt": args.salt,
                   "stripped_fields": stripped, "command": " ".join(sys.argv), **extra}
-    cases, meta = replay(alerts, adapter, client, args.prompt, args.contract, verifier, out_dir, args.max_turns,
-                         args.window, args.workers, args.max_tokens, meta_extra, progress)
+    if args.engine == "staged":
+        cases, meta = run_staged(args, spec, alerts, adapter, verifier, out_dir, meta_extra, progress)
+    else:
+        cases, meta = replay(alerts, adapter, client, args.prompt, args.contract, verifier, out_dir, args.max_turns,
+                             args.window, args.workers, args.max_tokens, meta_extra, progress)
     print(f"run written to {out_dir}")
     code = emit_score(out_dir, cases, scorer.load_truth(args.truth), args) if args.truth else 0
     if args.audit_rate is None:
@@ -123,6 +130,19 @@ def cmd_replay(args):
                                     args.audit_exclude_actions, args.audit_exclude_field, args.workers, args.audit_max_tokens)
     emit_audit(audit_dir, cases, records, audit_meta, scorer.load_truth(args.truth) if args.truth else None)
     return code
+
+
+def run_staged(args, spec, alerts, adapter, verifier, out_dir, meta_extra, progress):
+    from .staged import StagedConfig, replay_staged
+    for flag in ("max_investigator_turns", "followup_turns", "max_evidence_rounds"):
+        if getattr(args, flag) < 1:
+            raise UsageError(f"--{flag.replace('_', '-')} must be >= 1")
+    judge_base = resolve_spec(args.judge_model, args.models, {"base_url": args.base_url, "max_tokens": args.max_tokens}) if args.judge_model else spec
+    investigator = make_client(stage_spec(spec, "investigate"))
+    judge = make_client(stage_spec(judge_base, "judge"))
+    config = StagedConfig(args.max_investigator_turns, args.followup_turns, args.max_evidence_rounds, args.window, args.max_tokens)
+    return replay_staged(alerts, adapter, investigator, judge, args.investigator_prompt, args.judge_prompt, args.contract, verifier, out_dir,
+                         config, args.workers, {**meta_extra, "engine": "staged"}, progress)
 
 
 def split_list(text):
@@ -323,6 +343,28 @@ def cmd_show(args):
                 print(f"rows: {len(q.get('rows') or [])}{' ' + ','.join(flags) if flags else ''}{extra}")
                 for row in (q.get("rows") or [])[: None if args.full else 5]:
                     print(f"  {json.dumps(row, default=str)[:300 if not args.full else None]}")
+    staged = case.get("staged")
+    if staged:
+        print(f"\nstaged: rounds={staged.get('evidence_rounds')} investigator_turns={staged.get('investigator_turns')} "
+              f"followup_turns={staged.get('followup_turns')} queries={len(case['queries'])} judge={staged.get('judge_verdict')} action={(staged.get('action') or {}).get('action')}")
+        print(f"search: {staged.get('search_status')} (investigator errors: {staged.get('investigator_errors')})")
+        if staged.get("hypotheses"):
+            print(f"hypotheses: {json.dumps(staged['hypotheses'], default=str)[:None if args.full else 600]}")
+        if staged.get("deciding_question"):
+            print(f"deciding question: {staged['deciding_question']}")
+        for verdict in staged.get("judge_verdicts") or ():
+            print(f"judge round {verdict.get('round')}: {verdict.get('verdict')} ({verdict.get('confidence')}): {verdict.get('reason')}")
+            if verdict.get("missing_evidence"):
+                print(f"  missing: {verdict['missing_evidence']}")
+        for number, q in enumerate(case["queries"], 1):
+            print(f"\n[{q.get('stage')}] query {number}: {q['expr']}  [{q.get('start')} .. {q.get('end')}]")
+            if q.get("error"):
+                print(f"ERROR: {q['error']}")
+                continue
+            flags = [f for f in ("truncated", "aggregated", "clamped") if q.get(f)]
+            print(f"rows: {len(q.get('rows') or [])}{' ' + ','.join(flags) if flags else ''}")
+            for row in (q.get("rows") or [])[: None if args.full else 3]:
+                print(f"  {json.dumps(row, default=str)[:300 if not args.full else None]}")
     print()
     for number, proposal in enumerate(case.get("proposals") or (), 1):
         print(f"proposal {number} after {proposal['after_queries']} queries: {proposal['verdict']} ({proposal.get('confidence')}): {proposal.get('reason')}")
@@ -505,6 +547,14 @@ def build_parser():
     p.add_argument("--audit-prompt", default=DEFAULT_AUDIT_PROMPT)
     p.add_argument("--audit-exclude-actions", help="comma-separated actions hidden from the auditor after the initial close (benchmark IR records)")
     p.add_argument("--audit-exclude-field", default=audit.DEFAULT_EXCLUDE_FIELD)
+    p.add_argument("--engine", choices=["react", "staged"], default="react",
+                   help="react (default): one investigator agent in a query loop. staged: an evidence investigator searches the SIEM, then a clean-context 4-way judge decides from the dossier")
+    p.add_argument("--judge-model", help="staged: profile or provider:model for the judge; default --model")
+    p.add_argument("--investigator-prompt", default=DEFAULT_INVESTIGATOR_PROMPT)
+    p.add_argument("--judge-prompt", default=DEFAULT_JUDGE_PROMPT)
+    p.add_argument("--max-investigator-turns", type=int, default=10, help="staged: investigator replies before the first judgement (default 10)")
+    p.add_argument("--followup-turns", type=int, default=4, help="staged: investigator replies per follow-up search (default 4)")
+    p.add_argument("--max-evidence-rounds", type=int, default=2, help="staged: judge rounds; each but the last may send missing evidence back to the investigator (default 2)")
     scoring(p)
     p.set_defaults(func=cmd_replay)
 

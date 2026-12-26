@@ -4,6 +4,14 @@
  "mock-cautious": {"provider": "mock", "model": "cautious"},
  "mock-skeptic-confirm": {"provider": "mock", "model": "confirm"},
  "mock-skeptic-veto": {"provider": "mock", "model": "veto"},
+ "openai": {
+  "provider": "openai",
+  "model": "gpt-4o",
+  "api_key_env": "OPENAI_API_KEY",
+  "temperature": 0,
+  "max_tokens": 8000,
+  "timeout": 600
+ },
  "openai-compatible": {
   "provider": "openai",
   "model": "REPLACE-with-the-served-model-id",

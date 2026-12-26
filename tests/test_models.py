@@ -117,6 +117,44 @@ class OpenAICompatible(unittest.TestCase):
         self.assertEqual(server.requests[0]["headers"]["authorization"], "Bearer sekrit")
 
 
+class OpenAIHosted(unittest.TestCase):
+    def send(self, spec, environ):
+        with mock.patch.dict(os.environ, environ, clear=True), \
+                mock.patch.object(models, "post_json", return_value=chat(content='{"verdict": "unknown"}')) as post:
+            make_client(spec).complete("sys", MESSAGES, 500)
+        url, _, headers, _ = post.call_args.args
+        return url, headers
+
+    def test_provider_model_string_defaults_to_the_openai_api_and_key(self):
+        url, headers = self.send(resolve_spec("openai:gpt-4o"), {"OPENAI_API_KEY": "sekrit"})
+        self.assertEqual(url, "https://api.openai.com/v1/chat/completions")
+        self.assertEqual(headers, {"Authorization": "Bearer sekrit"})
+
+    def test_missing_key_for_the_openai_api_is_a_clear_error(self):
+        for base in ({}, {"base_url": "https://api.openai.com/v1"}):
+            with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(models, "post_json") as post:
+                with self.assertRaisesRegex(BackendError, "needs OPENAI_API_KEY"):
+                    make_client({**resolve_spec("openai:gpt-4o"), **base}).complete("sys", MESSAGES, 500)
+            post.assert_not_called()
+
+    def test_custom_server_without_a_key_still_works(self):
+        url, headers = self.send({"provider": "openai", "model": "m", "base_url": "http://box:8000"}, {})
+        self.assertEqual((url, headers), ("http://box:8000/v1/chat/completions", {}))
+
+    def test_openai_key_is_not_sent_to_a_server_whose_profile_names_another_key(self):
+        spec = {"provider": "openai", "model": "m", "base_url": "http://box:8000", "api_key_env": "BOX_TOKEN"}
+        self.assertEqual(self.send(spec, {"OPENAI_API_KEY": "sekrit"})[1], {})
+        del spec["api_key_env"]
+        self.assertEqual(self.send(spec, {"OPENAI_API_KEY": "sekrit"})[1], {"Authorization": "Bearer sekrit"})
+
+    def test_profile_naming_unset_base_url_env_does_not_fall_back_to_openai(self):
+        spec = resolve_spec("openai-compatible", os.path.join(ROOT, "config", "models.json"))
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sekrit"}, clear=True), mock.patch.object(models, "post_json") as post:
+            with self.assertRaisesRegex(BackendError, "base_url_env"):
+                make_client(spec).complete("sys", MESSAGES, 500)
+        post.assert_not_called()
+
+
 def anthropic_reply(text, stop="end_turn"):
     return {"content": [{"type": "text", "text": text}] if text else [], "stop_reason": stop,
             "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 90}}
@@ -136,7 +174,7 @@ class AnthropicHttpFallback(unittest.TestCase):
         sent = server.requests[0]
         self.assertEqual(sent["path"], "/v1/messages")
         self.assertEqual(sent["headers"]["x-api-key"], "k")
-        self.assertIn("anthropic-version", sent["headers"])
+        self.assertEqual(sent["headers"]["anthropic-version"], "2023-06-01")
         self.assertEqual(sent["body"]["system"][0]["text"], "system text")
         self.assertNotIn("temperature", sent["body"])
         self.assertNotIn("tool_choice", sent["body"])
@@ -197,6 +235,7 @@ class Specs(unittest.TestCase):
     def test_profiles_and_provider_model_strings(self):
         path = os.path.join(ROOT, "config", "models.json")
         self.assertEqual(resolve_spec("qwen4", path)["reply_tool"], True)
+        self.assertEqual(resolve_spec("openai", path)["model"], "gpt-4o")
         self.assertEqual(resolve_spec("anthropic:claude-opus-5-5", path)["provider"], "anthropic")
         self.assertEqual(resolve_spec("mock")["provider"], "mock")
         with self.assertRaises(BackendError):

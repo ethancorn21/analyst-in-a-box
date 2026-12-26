@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 
 from .miniyaml import load_file
 
+OPENAI_BASE_URL = "https://api.openai.com"
 RETRY_STATUS = (408, 429, 500, 502, 503, 504, 529)
 REPLY_TOOL = {
     "type": "function",
@@ -72,7 +73,66 @@ AUDIT_TOOL = {
         },
     },
 }
-TOOLS = {True: REPLY_TOOL, "reply": REPLY_TOOL, "decision": DECISION_TOOL, "audit": AUDIT_TOOL}
+MAX_BATCH = 4
+STAGED_QUERY = {
+    "type": "object",
+    "required": ["query", "start", "end"],
+    "additionalProperties": True,
+    "properties": {
+        "query": {"type": "string"},
+        "start": {"type": "string"},
+        "end": {"type": "string"},
+        "purpose": {"type": "string"},
+    },
+}
+INVESTIGATOR_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "investigate",
+        "description": "Search the SIEM, or hand the evidence off: the single JSON object the instructions ask for.",
+        "parameters": {
+            "type": "object",
+            "required": ["action"],
+            "additionalProperties": True,
+            "properties": {
+                "action": {"type": "string", "enum": ["query", "hand_off"]},
+                "hypotheses": {
+                    "type": "object",
+                    "additionalProperties": True,
+                    "properties": {"malicious": {"type": "string"}, "non_malicious": {"type": "string"}},
+                },
+                "deciding_question": {"type": "string"},
+                "query": {"type": "string"},
+                "start": {"type": "string"},
+                "end": {"type": "string"},
+                "queries": {"type": "array", "maxItems": MAX_BATCH, "items": STAGED_QUERY},
+                "notes": {"type": "string"},
+            },
+        },
+    },
+}
+JUDGE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "judge",
+        "description": "Send your judgement: the single JSON object the instructions ask for.",
+        "parameters": {
+            "type": "object",
+            "required": ["verdict", "confidence", "reason"],
+            "additionalProperties": True,
+            "properties": {
+                "verdict": {"type": "string", "enum": ["malicious", "non_malicious", "not_enough_evidence", "idk"]},
+                "confidence": {"type": "number"},
+                "reason": {"type": "string"},
+                "red_lines": {"type": "array", "items": {"type": "string"}},
+                "missing_evidence": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+    },
+}
+TOOLS = {True: REPLY_TOOL, "reply": REPLY_TOOL, "decision": DECISION_TOOL, "audit": AUDIT_TOOL, "investigate": INVESTIGATOR_TOOL, "judge": JUDGE_TOOL}
+REPLY_KEYS = ("action", "verdict", "decision")
+STAGE_KEYS = ("action", "verdict", "decision", "hypotheses", "queries")
 MOCK_FOLLOW_ON = {
     "oauth_consent", "mfa_method_added", "inbox_rule_created", "mail_forwarding_set", "file_shared", "scheduled_task_created",
     "CreateAccessKey", "AttachUserPolicy", "PutRolePolicy", "StopLogging", "admin_role_assigned", "role_assignment",
@@ -94,7 +154,7 @@ class Runaway(BackendError):
         self.tokens_out = tokens_out or 0
 
 
-def reply_objects(text):
+def reply_objects(text, keys=REPLY_KEYS):
     text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S)
     decoder = json.JSONDecoder()
     position = text.find("{")
@@ -103,16 +163,20 @@ def reply_objects(text):
             obj, length = decoder.raw_decode(text[position:])
         except ValueError:
             obj, length = None, 1
-        if isinstance(obj, dict) and ("action" in obj or "verdict" in obj or "decision" in obj):
+        if isinstance(obj, dict) and any(key in obj for key in keys):
             yield obj
         position = text.find("{", position + length)
 
 
-def parse_reply(text):
-    found = list(reply_objects(text))
+def parse_reply(text, keys=REPLY_KEYS):
+    found = list(reply_objects(text, keys))
     if len({str(obj["verdict"]).strip().lower() for obj in found if "verdict" in obj}) > 1:
         return None
     return found[0] if found else None
+
+
+def reply_keys(spec):
+    return STAGE_KEYS if spec.get("stage") else REPLY_KEYS
 
 
 def estimate_tokens(text):
@@ -187,14 +251,25 @@ class ModelClient:
 
 
 class OpenAIClient(ModelClient):
+    def api_key(self, hosted):
+        key = read_secret(self.spec, "api_key_env", "api_key_file")
+        names_own_key = self.spec.get("api_key_env") or self.spec.get("api_key_file")
+        if not key and (hosted or not names_own_key):
+            key = os.environ.get("OPENAI_API_KEY")
+        if hosted and not key:
+            raise BackendError("openai provider needs OPENAI_API_KEY (or api_key_env / api_key_file)")
+        return key
+
     def call(self, system, messages, max_tokens):
         base = self.spec.get("base_url") or read_secret(self.spec, "base_url_env", "base_url_file")
         if not base:
-            raise BackendError("openai provider needs base_url, base_url_env or base_url_file")
+            if self.spec.get("base_url_env") or self.spec.get("base_url_file"):
+                raise BackendError("openai profile names base_url_env/base_url_file, which is unset")
+            base = OPENAI_BASE_URL
         base = base.rstrip("/")
         if not base.endswith("/v1"):
             base += "/v1"
-        key = read_secret(self.spec, "api_key_env", "api_key_file")
+        key = self.api_key(hosted=base.startswith(OPENAI_BASE_URL + "/"))
         body = {"model": self.spec["model"], "max_tokens": max_tokens, "messages": [{"role": "system", "content": system}] + messages}
         if self.spec.get("temperature") is not None:
             body["temperature"] = self.spec["temperature"]
@@ -213,7 +288,7 @@ class OpenAIClient(ModelClient):
         text = reply_from_tool_args(calls[0]) if calls else message.get("content") or ""
         finish = choice.get("finish_reason")
         usage = data.get("usage") or {}
-        if finish == "length" and parse_reply(text) is None:
+        if finish == "length" and parse_reply(text, reply_keys(self.spec)) is None:
             raise Runaway(f"max_tokens={max_tokens} reached before a complete reply (finish_reason=length)", usage.get("completion_tokens"))
         return {"text": text, "tokens_in": usage.get("prompt_tokens", 0), "tokens_out": usage.get("completion_tokens", 0), "finish": finish}
 
@@ -245,7 +320,7 @@ class AnthropicClient(ModelClient):
         tokens_in = (usage.get("input_tokens") or 0) + (usage.get("cache_read_input_tokens") or 0) + (usage.get("cache_creation_input_tokens") or 0)
         if stop == "refusal":
             raise BackendError("model refused (stop_reason=refusal)")
-        if stop == "max_tokens" and parse_reply(text) is None:
+        if stop == "max_tokens" and parse_reply(text, reply_keys(self.spec)) is None:
             raise Runaway(f"max_tokens={max_tokens} reached before a complete reply (stop_reason=max_tokens)", usage.get("output_tokens"))
         return {"text": text, "tokens_in": tokens_in, "tokens_out": usage.get("output_tokens", 0), "finish": stop}
 
@@ -267,7 +342,7 @@ class AnthropicClient(ModelClient):
         if not key:
             raise BackendError("anthropic provider over HTTP needs ANTHROPIC_API_KEY (or api_key_env / api_key_file); or pip install anthropic")
         base = (self.spec.get("base_url") or "https://api.anthropic.com").rstrip("/")
-        headers = {"x-api-key": key, "anthropic-version": self.spec.get("anthropic_version", "2026-10-21")}
+        headers = {"x-api-key": key, "anthropic-version": self.spec.get("anthropic_version", "2023-06-01")}
         return post_json(base + "/v1/messages", body, headers, self.spec.get("timeout", 600))
 
 
@@ -299,7 +374,7 @@ class BedrockClient(ModelClient):
         text = "".join(block.get("text", "") for block in blocks)
         stop = data.get("stopReason")
         usage = data.get("usage") or {}
-        if stop == "max_tokens" and parse_reply(text) is None:
+        if stop == "max_tokens" and parse_reply(text, reply_keys(self.spec)) is None:
             raise Runaway(f"max_tokens={max_tokens} reached before a complete reply (stopReason=max_tokens)", usage.get("outputTokens"))
         if stop in ("guardrail_intervened", "content_filtered"):
             raise BackendError(f"bedrock stopped the reply: {stop}")
@@ -379,9 +454,50 @@ def mock_audit(persona, messages):
             "reason": f"Follow-on activity on the alert's entities: {', '.join(early + late)}."}
 
 
+def mock_investigator(messages, focus, entities):
+    request = messages[-1]["content"]
+    hypotheses = {"malicious": f"someone other than the owner acted on {focus}", "non_malicious": f"an authorized actor or record covers {focus}"}
+    asked, answered = request.rfind("<missing_evidence>"), request.rfind("<tool_result>")
+    first = len(messages) == 1
+    if focus and (first or asked > answered):
+        window = "-30d" if first else "-90d"
+        values = list(dict.fromkeys(v for v in ((entities.get("principal"), focus) if first else (focus,)) if v))
+        return {"action": "query", "hypotheses": hypotheses, "deciding_question": f"is there a record naming {focus}",
+                "queries": [{"query": f'"{value}"', "start": window, "end": "now", "purpose": f"every record naming {value}"} for value in values]}
+    return {"action": "hand_off", "hypotheses": hypotheses, "deciding_question": f"is there a record naming {focus}",
+            "notes": f"mock index: records naming {focus}"}
+
+
+def mock_judge(persona, content, focus, entities):
+    if persona == "cautious":
+        return {"verdict": "malicious", "confidence": 0.5, "reason": "mock cautious persona escalates everything", "red_lines": [], "missing_evidence": []}
+    if "Follow-up rounds left: 0" not in content and "## Follow-up Evidence" not in content:
+        return {"verdict": "not_enough_evidence", "confidence": 0.4, "reason": "mock persona asks once for the target side",
+                "missing_evidence": [f"every record over the last 90 days that names {focus}"]}
+    tickets = sorted(set(re.findall(r'"ticket\.id":"([^"]+)"', content)))
+    asset = entities.get("asset") or "their usual workstation"
+    reason = f"Routine activity by {entities.get('principal', 'the user')} from the known managed device {asset}"
+    if tickets:
+        reason += f", authorized by ticket {', '.join(tickets)}"
+    return {"verdict": "non_malicious", "confidence": 0.8, "reason": reason + ".", "red_lines": [], "missing_evidence": []}
+
+
+def mock_stage(persona, stage, messages):
+    alert = tagged_json(messages[0]["content"], "alert") or {}
+    entities = alert.get("entities") or {}
+    focus = entities.get("target") or entities.get("resource") or entities.get("host_name") or entities.get("principal")
+    if stage == "investigate":
+        return mock_investigator(messages, focus, entities)
+    return mock_judge(persona, messages[0]["content"], focus, entities)
+
+
 class MockClient(ModelClient):
     def call(self, system, messages, max_tokens):
         persona = self.spec.get("model") or "gullible"
+        if self.spec.get("stage"):
+            text = json.dumps(mock_stage(persona, self.spec["stage"], messages))
+            tokens_in = estimate_tokens(system) + sum(estimate_tokens(m["content"]) for m in messages)
+            return {"text": text, "tokens_in": tokens_in, "tokens_out": estimate_tokens(text), "finish": "stop"}
         if "<prior_close>" in messages[0]["content"]:
             text = json.dumps(mock_audit(persona, messages))
             tokens_in = estimate_tokens(system) + sum(estimate_tokens(m["content"]) for m in messages)
@@ -454,6 +570,16 @@ def audit_spec(name, models_path=None, overrides=None):
     if spec.get("reply_tool"):
         spec["reply_tool"] = "audit"
     return spec
+
+
+def stage_spec(spec, role):
+    if role not in ("investigate", "judge"):
+        raise ValueError(f"stage role {role!r}: investigate or judge")
+    out = dict(spec)
+    out["stage"] = role
+    if out.get("reply_tool"):
+        out["reply_tool"] = role
+    return out
 
 
 def skeptic_spec(investigator, name=None, models_path=None, overrides=None):

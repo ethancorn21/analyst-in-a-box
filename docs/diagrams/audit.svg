@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 610" width="760" height="610" role="img" aria-label="A second look at closed alerts">
+<style>
+svg{--bg:#ffffff;--fg:#17191c;--line:#5b616b;--fill:#f3f4f6;font-family:system-ui,sans-serif}
+@media (prefers-color-scheme:dark){svg{--bg:#15171a;--fg:#e8e9eb;--line:#a0a6b0;--fill:#23262b}}
+.bg{fill:var(--bg)}
+.node{fill:var(--fill);stroke:var(--line);stroke-width:1.4}
+.wire{fill:none;stroke:var(--line);stroke-width:1.3}
+.head{fill:var(--line)}
+.frame{fill:none;stroke:var(--line);stroke-width:1.2;stroke-dasharray:5 4}
+text{fill:var(--fg);font-size:12.5px}
+.note{font-size:11.5px;fill:var(--line)}
+</style>
+<defs><marker id="audit-head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0 0L10 5L0 10z"/></marker></defs>
+<rect class="bg" width="760" height="610"/>
+<rect class="frame" x="30" y="286" width="490" height="118" rx="6"/>
+<polyline class="wire" points="360,48.0 360,72.0" marker-end="url(#audit-head)"/>
+<polyline class="wire" points="360,120.0 360,144.0" marker-end="url(#audit-head)"/>
+<polyline class="wire" points="360,192.0 360,216.0" marker-end="url(#audit-head)"/>
+<polyline class="wire" points="360,264.0 360,322.0" marker-end="url(#audit-head)"/>
+<polyline class="wire" points="255.25,337 205.0,337" marker-end="url(#audit-head)"/>
+<polyline class="wire" points="205.0,355 255.25,355" marker-end="url(#audit-head)"/>
+<polyline class="wire" points="561.0,346 470.0,346" marker-end="url(#audit-head)"/>
+<polyline class="wire" points="360,370.0 360,482.0" marker-end="url(#audit-head)"/>
+<polyline class="wire" points="360,434 140,434 140,482.0" marker-end="url(#audit-head)"/>
+<polyline class="wire" points="360,434 610,434 610,476.0" marker-end="url(#audit-head)"/>
+<polygon class="node" points="42.0,578.0 66.0,578.0 54.0,598.0 30.0,598.0"/>
+<text class="note" x="74" y="592">input</text>
+<polygon class="node" points="150.0,578.0 186.0,578.0 186.0,598.0 150.0,598.0"/>
+<text class="note" x="194" y="592">software action</text>
+<polygon class="node" points="354.0,578.0 362.0,578.0 376.0,588 362.0,598.0 354.0,598.0 340.0,588"/>
+<text class="note" x="384" y="592">AI action</text>
+<rect class="frame" x="520" y="578" width="36" height="20"/>
+<text class="note" x="564" y="592">AI picks its next step</text>
+<polygon class="node" points="257.0,12.0 475.0,12.0 463.0,48.0 245.0,48.0"/>
+<text text-anchor="middle" x="360" y="34.5">closed alerts</text>
+<polygon class="node" points="215.0,72.0 505.0,72.0 505.0,120.0 215.0,120.0"/>
+<text text-anchor="middle" font-weight="600" x="360" y="92.5">Pick 1 in 5</text>
+<text text-anchor="middle" x="360" y="108.5">the same ones if you run it again</text>
+<polygon class="node" points="215.0,144.0 505.0,144.0 505.0,192.0 215.0,192.0"/>
+<text text-anchor="middle" font-weight="600" x="360" y="164.5">Move the clock ahead</text>
+<text text-anchor="middle" x="360" y="180.5">6 hours after the alert</text>
+<polygon class="node" points="215.0,216.0 505.0,216.0 505.0,264.0 215.0,264.0"/>
+<text text-anchor="middle" font-weight="600" x="360" y="236.5">Summarize the first look</text>
+<text text-anchor="middle" x="360" y="252.5">its reason and searches, not results</text>
+<text class="note" text-anchor="start" x="40" y="302">a fresh investigation, up to 32 turns</text>
+<polygon class="node" points="264.0,322.0 456.0,322.0 470.0,346 456.0,370.0 264.0,370.0 250.0,346"/>
+<text text-anchor="middle" font-weight="600" x="360" y="342.5">AI auditor</text>
+<text text-anchor="middle" x="360" y="358.5">search more, or decide</text>
+<polygon class="node" points="45.0,322.0 205.0,322.0 205.0,370.0 45.0,370.0"/>
+<text text-anchor="middle" font-weight="600" x="125" y="342.5">Search the logs</text>
+<text text-anchor="middle" x="125" y="358.5">results go back</text>
+<polygon class="node" points="567.0,328.0 745.0,328.0 733.0,364.0 555.0,364.0"/>
+<text text-anchor="middle" x="650" y="350.5">audit instructions</text>
+<polygon class="node" points="45.0,482.0 235.0,482.0 235.0,518.0 45.0,518.0"/>
+<text text-anchor="middle" x="140" y="504.5">Close stands</text>
+<polygon class="node" points="265.0,482.0 455.0,482.0 455.0,518.0 265.0,518.0"/>
+<text text-anchor="middle" x="360" y="504.5">Mark for a person</text>
+<polygon class="node" points="495.0,476.0 725.0,476.0 725.0,524.0 495.0,524.0"/>
+<text text-anchor="middle" font-weight="600" x="610" y="496.5">Mark for a person</text>
+<text text-anchor="middle" x="610" y="512.5">the audit did not finish</text>
+<text class="note" text-anchor="start" x="148" y="454">agrees</text>
+<text class="note" text-anchor="start" x="368" y="454">disagrees</text>
+<text class="note" text-anchor="start" x="618" y="454">no answer or error</text>
+</svg>

@@ -1,198 +1,151 @@
-# analyst-harness: architecture
+# analyst-in-a-box: how it works
 
-Describes the working tree of 2026-12-22, including changes not yet committed.
+**It tests whether an AI can be trusted to close security alerts.** You give it alerts your team has already resolved. The AI investigates each one again without seeing the answer, and you get a score: how many real attacks it would have closed, and how many harmless alerts it would have passed to a person.
 
-## What it is
+It does not watch live alerts, and it does not change anything in your systems.
 
-analyst-harness replays **already-resolved** SIEM alerts to an LLM analyst, lets it investigate with read-only queries, and scores its decisions against what really happened. It measures how far a model can be trusted to close alerts. It does not ingest a live alert queue or take response actions.
+**How to read the diagrams**
 
-Four roles appear throughout:
+| Shape | Meaning |
+|---|---|
+| Slanted box | input |
+| Rectangle | step done by software |
+| Hexagon | step done by AI |
+| Dashed frame | the AI chooses what to do next |
 
-| Role | Job | Sees the truth file |
+**What you provide**
+
+| Name in the diagrams | What it is |
+|---|---|
+| Old, resolved alerts | alerts your team already worked (`alerts.jsonl`) |
+| Answer key | how each one really turned out (`truth.jsonl`); only the scoring step reads it |
+| Your SIEM logs | the logs the AI searches, live or exported |
+| Data guide | a page describing your log fields and how to search them (`config/adapter_contract.md`) |
+| Your rules | optional limits on what the AI may close |
+| Choice of AI | which model to use |
+
+The AI's instructions, including the audit instructions, come with the tool.
+
+A new SIEM needs a new data guide and a SIEM connector. The AI's instructions stay the same.
+
+## 1. How one alert flows
+
+![How one alert flows from start to score](diagrams/flow.svg)
+
+- **The AI does the investigating.** It decides what to search, reads what comes back and searches again until it can decide, up to 24 turns by default.
+- **Software runs each search.** Searches are read-only and cannot see anything logged after the cut-off.
+- **Any SIEM.** The data guide tells the AI what your logs look like and how to search them.
+- **Closing has to be earned.** Only "harmless" can close an alert, and only if every check that is turned on passes. Anything unclear or broken goes to a person. The optional second reviewer can send one question back to the AI analyst before it agrees.
+
+| | AI closed it | AI passed it to a person |
 |---|---|---|
-| Investigator | queries the SIEM and proposes a verdict | no |
-| Verifier | decides whether a proposed close stands | no |
-| Auditor | re-investigates a sample of closes on a later clock | no |
-| Scorer | compares outcomes with how alerts were resolved | yes |
+| **It was an attack** | missed attack | caught |
+| **It was harmless** | work saved | work wasted |
 
-## 1. The harness
+Score = 20 x missed attacks + wasted work. Lower is better.
 
-```mermaid
-flowchart TD
-    IN["<b>You supply</b><br/>alerts.jsonl, adapter contract, model profile"] --> INV
-    P["prompts"] --> INV["Investigator loop"]
-    INV <-->|query / rows| AD["SIEM adapter<br/>read-only, clamped"]
-    AD <--> S[("<b>You supply</b><br/>SIEM or events.jsonl")]
-    INV -->|proposed close| V["Verifier"]
-    V --> R[["run directory"]]
-    INV -->|escalation| R
-    R --> AU["Auditor loop"]
-    AU <-->|query / rows| AD
-    AU --> AR[["audit directory"]]
-    R --> SC["Scorer"]
-    AR --> SC
-    T["<b>You supply</b><br/>truth.jsonl"] --> SC
-    SC --> K["KPIs"]
+## 2. One log search
+
+![What happens to one log search](diagrams/query.svg)
+
+The AI is meant to see only what was knowable at the time, so anything logged after the cut-off is hidden. Attackers can write text into logs, so that text is disarmed before the AI reads it. A live SIEM connector must also apply the time limit inside the SIEM.
+
+## 3. The optional second look
+
+![A second look at closed alerts](diagrams/audit.svg)
+
+Optional. Some closed alerts are investigated again with later logs, to catch bad closes. It measures quality after the fact and does not stop attacks in real time.
+
+## 4. Try it
+
+The included sample has 6 alerts, 3 of them attacks, and a stand-in for the AI, so you need no model:
+
+```bash
+python3 -m harness replay \
+  --alerts examples/sample_historical/alerts.jsonl --truth examples/sample_historical/truth.jsonl \
+  --adapter jsonl:examples/sample_historical/events.jsonl \
+  --contract examples/sample_historical/contract.md \
+  --model mock --out runs/sample --audit-rate 1.0
 ```
 
-Boxes marked "You supply" come from your environment. The rest ships with the harness.
+It closes all 6, so it misses the 3 attacks, and the second look reopens those 3. This only shows that the parts are connected; it says nothing about how good a real AI is.
 
-The model's prompt is assembled from three layers, so only the middle one changes between environments:
+## 5. What is not automatic yet
 
-| Layer | File | Changes per SIEM |
-|---|---|---|
-| Analyst judgement | `prompts/universal-analyst.md` | no |
-| Schema facts | `config/adapter_contract.md` | yes |
-| Reply protocol (one JSON object per turn) | `PROTOCOL` in `harness/runner.py` | no |
+| You still have to | Today |
+|---|---|
+| Write the data guide | fill in `templates/adapter-contract.template.md` |
+| Connect a live SIEM | adapt a starter connector that has never run against a real SIEM |
+| Export alerts and the answer key | nothing exports them for you |
+| Choose an AI | edit `config/models.json` and add its credentials |
+| Run it continuously | you start each run by hand |
 
-## 2. Event life cycle
+If the AI cannot be reached, every alert goes to a person, so the score shows 0 missed attacks. Check the error count (`backend-err`) before trusting a result.
 
-One alert, from export to KPI.
+## 6. Codebase map
 
-```mermaid
-flowchart TD
-    A[Alert in alerts.jsonl] --> L["load_alerts: require alert_id, time, module, rule_id<br/>strip fields that reveal the answer"]
-    L --> SP["select_split: all, dev or holdout"]
-    SP --> CK["as_of_for: freeze clock at alert time + 90m"]
-    CK --> INV["investigate: model turns, 24 by default"]
-    INV -->|action = query| Q["adapter query"]
-    Q -->|rows or error| INV
-    INV -->|no verdict, backend error,<br/>harness crash| ESC
-    INV -->|suspicious or unknown| ESC[escalated]
-    INV -->|false_positive| I{"integrity:<br/>1+ query succeeded?"}
-    I -->|no| ESC
-    I -->|yes| PO{"policy, if loaded:<br/>passes?"}
-    PO -->|no| ESC
-    PO -->|yes| SK{"skeptic, if<br/>--verify skeptic"}
-    SK -->|off| CL[closed]
-    SK -->|confirm_close| CL
-    SK -->|escalate, error,<br/>unreadable| ESC
-    SK -->|request_followup| F["question goes back<br/>3+ replies remain"]
-    F --> INV
-    ESC --> W[cases.jsonl]
-    CL --> W
-    W --> SC["score against truth.jsonl"]
-    CL -.->|20% sample| AU[delayed audit]
-```
-
-A second `false_positive` after a follow-up goes through integrity, policy and skeptic again. By default there is one follow-up per alert.
-
-### The four outcomes
-
-| | Closed by the harness | Escalated to a person |
-|---|---|---|
-| **Truly malicious** | missed | caught |
-| **Truly benign** | auto-closed | needless |
-
-`fitness = 20 x missed + needless`, lower is better. A vetoed close is recorded with `final_verdict = unknown`.
-
-### Turn by turn
-
-```mermaid
-sequenceDiagram
-    participant R as runner
-    participant M as model
-    participant A as adapter
-    participant V as verifier
-    R->>M: system (prompt + contract + protocol) and alert
-    loop until a verdict or the turn limit
-        M->>R: {"action":"query", ...}
-        R->>A: guarded_query(expr, start, end, as_of)
-        A-->>R: rows
-        R->>M: tool_result and replies left
-    end
-    M->>R: {"action":"verdict","verdict":"false_positive"}
-    R->>V: judge(alert, case, proposal)
-    V-->>R: close, escalate, or follow-up question
-```
-
-A reply cut off by the token cap is retried once with a request to be shorter. A reply that is not one valid JSON object counts as a protocol error and the model is asked again.
-
-### One query
-
-```mermaid
-flowchart TD
-    Q[model query] --> RS["resolve times<br/>-24h, +30m, now, ISO"]
-    RS --> G{guarded_query}
-    G -->|empty, write-like,<br/>starts at or after as_of| E[ERROR text to model]
-    G --> CL["clamp end to as_of"]
-    CL --> AQ["adapter.query"]
-    AQ --> N["normalize, drop rows stamped<br/>after as_of, cap at 50 rows"]
-    N --> RE["render: 8000 chars,<br/>mark TRUNCATED"]
-    RE --> UF["unframe: escape fake<br/>tags inside log data"]
-    UF --> OUT[tool_result to model]
-```
-
-`unframe` stops log content from closing the `<tool_result>` block and posing as harness text.
-
-The time limit is applied three times: the query window is clamped, returned rows stamped later are dropped, and the scorer re-checks every stored row (`leakage`). A row with no readable timestamp cannot be checked by the last two, so a live adapter must pass the window to the SIEM's own time filter.
-
-### Delayed audit
-
-```mermaid
-flowchart TD
-    R[closed cases of a run] --> H["rank by sha256(seed:alert_id)<br/>take ceil(20% of closes)"]
-    H --> C["audit clock = alert time + 6h"]
-    C --> P["auditor sees: alert, earlier reason,<br/>earlier queries and row counts, no rows"]
-    P --> L["own query loop, 32 turns"]
-    L -->|uphold_close| U[upheld]
-    L -->|reopen_escalate| RO[reopened]
-    L -->|no verdict or error| AF["reopened, cause audit_failed"]
-```
-
-The audit is quality measurement after the fact, not a live defence. A reopen at +6h is a late catch.
-
-## 3. Codebase map
-
-```mermaid
-flowchart TD
-    main["__main__<br/>CLI"] --> runner
-    main --> audit
-    main --> scorer
-    main --> verify
-    main --> skeptic
-    main --> policy
-    main --> integrity
-    main --> models
-    main --> adapter
-    main --> clock
-    audit --> runner
-    audit --> clock
-    audit --> frame
-    audit --> models
-    audit --> adapter
-    runner --> verify
-    runner --> frame
-    runner --> models
-    runner --> clock
-    verify --> integrity
-    verify --> policy
-    verify --> models
-    skeptic --> frame
-    skeptic --> models
-    adapter --> query
-    adapter --> clock
-    scorer --> clock
-    policy --> miniyaml
-    models --> miniyaml
-```
+![Where each job lives in the code](diagrams/codebase.svg)
 
 ```text
-analyst-harness/
+analyst-in-a-box/
 ├── harness/          core package, standard library only
-├── prompts/          investigator, skeptic and auditor instructions
+├── prompts/          investigator, planner, judge, reviewer and auditor instructions
 ├── templates/        blank adapter contract
 ├── config/           model profiles, optional policy
 ├── adapters/         starting points for LogScale, Splunk, Sentinel, Elastic
 ├── examples/         6-alert sample and a filled contract
 ├── benchmarks/       corpus generator, importers, report
 ├── tests/            unittest suite
+├── docs/             this file and the diagram generator
 └── AGENTS.md         runbook for an agent setting it up
 ```
 
-## 4. Function reference
+## For developers
 
-### Entry point: `__main__.py`
+The rest of this page is for people changing the code. The diagrams are generated: edit `docs/diagrams/build.py`, then run `python3 docs/diagrams/build.py`. Describes the working tree of 2026-12-22, including uncommitted work.
+
+| Module | Imports |
+|---|---|
+| `__main__` | `adapter`, `audit`, `clock`, `integrity`, `models`, `policy`, `runner`, `scorer`, `skeptic`, `staged`, `verify` |
+| `adapter` | `clock`, `query` |
+| `audit` | `adapter`, `clock`, `frame`, `models`, `runner` |
+| `dossier` | `frame`, `runner` |
+| `models` | `miniyaml` |
+| `policy` | `miniyaml` |
+| `runner` | `clock`, `frame`, `models`, `verify` |
+| `scorer` | `clock` |
+| `skeptic` | `frame`, `models` |
+| `staged` | `clock`, `dossier`, `models`, `runner`, `verify` |
+| `verify` | `integrity`, `models`, `policy` |
+
+`clock`, `frame`, `integrity`, `miniyaml`, `query` import no other harness module.
+
+### Where the code differs from this design
+
+The design above is one AI that chooses every search. That is what the default mode (`react`) does today. The code also has these, which run searches that were written in advance:
+
+| In the code | What it does | Where |
+|---|---|---|
+| Fixed-step mode (`--engine staged`) | runs a set list of searches, then asks a planner and a judge | `harness/staged.py`, `prompts/evidence-planner.md`, `prompts/dossier-judge.md` |
+
+These files have never been committed, so deleting any of them is permanent.
+
+### Where each diagram step lives
+
+| Step in the diagrams | File |
+|---|---|
+| Prepare the alert, AI analyst | `harness/runner.py` |
+| SIEM connector | `harness/adapter.py` |
+| Did it search? | `harness/integrity.py` |
+| Your rules | `harness/policy.py` |
+| Second AI reviewer | `harness/skeptic.py` |
+| Order of the safety checks | `harness/verify.py` |
+| Second look | `harness/audit.py` |
+| Score card | `harness/scorer.py` |
+
+### Function reference
+
+#### Entry point: `__main__.py`
 
 Run as `python3 -m harness <command>`.
 
@@ -211,13 +164,14 @@ Run as `python3 -m harness <command>`.
 |---|---|
 | `build_parser`, `main` | define the CLI, dispatch, map errors to exit code 2 |
 | `build_verifier` | assemble integrity, policy and skeptic from the flags |
+| `run_staged` | build the planner and judge clients for `--engine staged` |
 | `run_audit`, `emit_audit`, `audit_progress` | run, print and report audit progress |
 | `emit_score`, `truth_for`, `verify_label` | write `summary.json`, find the truth file, name a run's verify mode |
 | `add_thresholds`, `threshold_args`, `output_format` | shared CLI flags |
 | `options_from`, `split_list`, `slug`, `first_existing` | parse options and pick default paths (`*.local.*` wins) |
 | `UsageError` | bad command line or missing input |
 
-### Investigation: `runner.py`
+#### Investigation: `runner.py`
 
 | Function | Purpose |
 |---|---|
@@ -236,7 +190,31 @@ Run as `python3 -m harness <command>`.
 | `norm_verdict` | map synonyms such as `benign` or `malicious` to the three verdicts |
 | `sha256_file`, `sha256_text`, `git_commit` | provenance recorded with each run |
 
-### SIEM access: `adapter.py`
+#### Fixed-step mode: `staged.py`
+
+| Function or class | Purpose |
+|---|---|
+| `replay_staged` | run all alerts, write `cases.jsonl` and `run_meta.json` |
+| `investigate_staged`, `safe_investigate_staged` | one alert; a crash becomes an escalated case |
+| `StagedRun.run` | prefetch, plan, execute, judge, decide, dispatch |
+| `StagedRun.call` | one model reply, with one retry |
+| `StagedRun.plan`, `StagedRun.execute` | ask for queries, run them |
+| `StagedRun.judge_once`, `StagedRun.adjudicate`, `StagedRun.gather` | judge rounds and the follow-up evidence between them |
+| `StagedRun.decide`, `StagedRun.fail`, `StagedRun.finish` | verify the verdict, escalate on failure, close out the case |
+| `planner_system_text`, `judge_system_text`, `alert_block`, `planner_message`, `judge_message` | build what each model reads |
+| `clean_queries`, `text_list`, `strip_comments`, `read_text` | sanitise model output and files |
+
+#### Evidence dossier: `dossier.py`
+
+| Function or class | Purpose |
+|---|---|
+| `EvidenceToolbox` | per-alert query record; runs each query once and renders the results |
+| `render_dossier`, `allocate`, `cut_lines`, `query_head`, `query_lines`, `as_result` | fit results into the size limit |
+| `ActionDispatcher` | record a verdict as an outcome; nothing is actually done |
+| `norm_four_way`, `frame_text`, `json_block`, `one_line`, `strip_comments` | normalise verdicts, escape and tidy text |
+| `query_key` | identify a repeated query |
+
+#### SIEM access: `adapter.py`
 
 | Function or class | Purpose |
 |---|---|
@@ -251,7 +229,7 @@ Run as `python3 -m harness <command>`.
 | `normalize` | accept a list or dict result and detect aggregates |
 | `AdapterError` | refused or failed query |
 
-### Offline query language: `query.py`
+#### Offline query language: `query.py`
 
 | Function or class | Purpose |
 |---|---|
@@ -264,7 +242,7 @@ Run as `python3 -m harness <command>`.
 | `values_of`, `as_text`, `as_number` | type coercion |
 | `QueryError` | unreadable query |
 
-### Close verification
+#### Close verification
 
 | File | Function or class | Purpose |
 |---|---|---|
@@ -281,7 +259,7 @@ Run as `python3 -m harness <command>`.
 | `skeptic.py` | `build_system`, `message`, `evidence`, `describe`, `as_result` | show the verifier the same rows the investigator got |
 | `skeptic.py` | `parse_decision`, `decision_objects`, `norm_decision` | read one unambiguous decision |
 
-### Delayed audit: `audit.py`
+#### Delayed audit: `audit.py`
 
 | Function or class | Purpose |
 |---|---|
@@ -298,22 +276,22 @@ Run as `python3 -m harness <command>`.
 | `load_audit`, `is_audit_dir`, `write_jsonl`, `unframe` | file and text helpers |
 | `AuditError` | invalid audit settings |
 
-### Models: `models.py`
+#### Models: `models.py`
 
 | Function or class | Purpose |
 |---|---|
 | `ModelClient.complete` | one call shape for every provider, with timing |
-| `OpenAIClient` | any OpenAI-compatible server (vLLM, llama.cpp, LiteLLM) |
+| `OpenAIClient` | the OpenAI API by default, or any compatible server (vLLM, llama.cpp, LiteLLM) |
 | `AnthropicClient` | Claude, through the SDK or plain HTTP |
 | `BedrockClient` | AWS Bedrock Converse |
-| `MockClient`, `mock_decision`, `mock_audit`, `tagged_json`, `result_rows`, `row_moment` | scripted fake model for tests, no judgement |
-| `resolve_spec`, `skeptic_spec`, `audit_spec`, `load_models_file`, `make_client` | turn `--model` into a client |
-| `parse_reply`, `reply_objects`, `reply_from_tool_args` | extract one JSON reply; conflicting verdicts are rejected |
+| `MockClient`, `mock_decision`, `mock_audit`, `mock_stage`, `tagged_json`, `result_rows`, `row_moment` | scripted fake model for tests, no judgement |
+| `resolve_spec`, `skeptic_spec`, `audit_spec`, `stage_spec`, `load_models_file`, `make_client` | turn `--model` into a client |
+| `parse_reply`, `reply_objects`, `reply_keys`, `reply_from_tool_args` | extract one JSON reply; conflicting verdicts are rejected |
 | `post_json`, `read_secret`, `public_spec` | HTTP with retry, load keys, keep keys out of run files |
 | `estimate_tokens` | token estimate for the mock |
 | `BackendError`, `Runaway` | call failure, reply cut off by the token cap |
 
-### Scoring: `scorer.py`
+#### Scoring: `scorer.py`
 
 | Function | Purpose |
 |---|---|
@@ -331,7 +309,7 @@ Run as `python3 -m harness <command>`.
 | `render`, `report`, `markdown_report`, `audit_report`, `to_csv`, `metric_rows` | output formats |
 | `table`, `markdown_table`, `kpi_table`, `detail_table`, `breakdown_table`, `layer_table`, `group_rows`, `lift_line`, `skeptic_line`, `pct`, `pct_ci`, `num` | formatting |
 
-### Shared utilities
+#### Shared utilities
 
 | File | Function or class | Purpose |
 |---|---|---|
@@ -339,7 +317,7 @@ Run as `python3 -m harness <command>`.
 | `frame.py` | `render`, `unframe` | safe, size-limited result text |
 | `miniyaml.py` | `load_file`, `loads`, `parse_block`, `parse_map`, `parse_list`, `scalar`, `split_inline`, `strip_comment`, `YamlError` | small YAML subset so there are no dependencies |
 
-### Around the core
+#### Around the core
 
 | File | Purpose |
 |---|---|
@@ -348,31 +326,3 @@ Run as `python3 -m harness <command>`.
 | `benchmarks/import_soclab.py` | convert suites from the sibling `soclab` project |
 | `benchmarks/public/import_ait.py` | convert the public AIT Linux datasets (needs PyYAML) |
 | `benchmarks/public/remote_zip.py`, `pull_ait.sh` | download selected files from large archives |
-
-## 5. Run it
-
-With the bundled sample and no model:
-
-```bash
-python3 -m harness replay \
-  --alerts examples/sample_historical/alerts.jsonl --truth examples/sample_historical/truth.jsonl \
-  --adapter jsonl:examples/sample_historical/events.jsonl \
-  --contract examples/sample_historical/contract.md \
-  --model mock --out runs/sample --audit-rate 1.0
-```
-
-Expected: all 6 alerts close, the 3 attacks are missed, and the mock audit reopens those 3. This proves the wiring only.
-
-## 6. Between here and "just works"
-
-The sample runs out of the box. A new environment does not yet:
-
-| Step still done by hand | Today |
-|---|---|
-| Write the adapter contract | fill in `templates/adapter-contract.template.md`; `replay` stops without it |
-| Connect a live SIEM | adapt an untested class in `adapters/template_siem.py` |
-| Export alerts and truth | no exporter for any SIEM |
-| Choose a model | edit a profile in `config/models.json` and set its credentials |
-| Run continuously | no live alert intake or scheduler; replay and audit are batch commands |
-
-A failed model call escalates the alert, so a run where every call fails reports 0 missed. Check `backend_errors` before reading any result.
