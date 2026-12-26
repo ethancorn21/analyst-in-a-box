@@ -8,7 +8,7 @@ import sys
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
-from . import audit, mutate, probe, scorer
+from . import audit, mutate, probe, scorer, watch
 from .adapter import AdapterError, load_adapter
 from .clock import iso, parse_duration, parse_time
 from .integrity import IntegrityConfigError, integrity_config
@@ -65,7 +65,7 @@ def make_adapters_importable():
 
 def require_contract(path):
     if not os.path.exists(path):
-        raise UsageError(f"{path} does not exist: create it from templates/adapter-contract.template.md (AGENTS.md step 1) or pass --contract")
+        raise UsageError(f"{path} does not exist: create it from templates/adapter-contract.template.md (AGENTS.md step 2) or pass --contract")
 
 
 def default_verify(args):
@@ -224,8 +224,8 @@ def open_trace(trace_dir, meta):
         json.dump(meta, handle, indent=1, default=str)
 
 
-def queue_record(case, decision):
-    return {**case, "decision": decision, "audit_due": iso(parse_time(case["as_of"]) + QUEUE_DELAY)}
+def queue_record(case, decision, delay=QUEUE_DELAY):
+    return {**case, "decision": decision, "audit_due": iso(parse_time(case["as_of"]) + delay)}
 
 
 def run_hook(command, decision):
@@ -263,7 +263,7 @@ def cleaned(alert):
     return clean
 
 
-def cmd_triage(args):
+def live_bench(args):
     make_adapters_importable()
     require_contract(args.contract)
     args.verify = default_verify(args)
@@ -276,17 +276,81 @@ def cmd_triage(args):
     investigator, judge, config = staged_parts(args, spec)
     adapter = load_adapter(args.adapter, options_from(args.adapter_opt))
     bench = build_bench(adapter, investigator, judge, args.investigator_prompt, args.judge_prompt, args.contract, verifier, config)
-    alerts = read_triage_input(args)
-    if "mock" in (investigator.spec["provider"], judge.spec["provider"]):
+    return bench, {**bench.meta, "live": True, "adapter_spec": args.adapter, "command": " ".join(sys.argv), **extra}
+
+
+def warn_about_mock(*clients):
+    if any(client.spec["provider"] == "mock" for client in clients):
         note("warning: the mock model is a test stand-in with no judgement; do not act on its decisions (pass --model)")
+
+
+def cmd_triage(args):
+    bench, meta = live_bench(args)
+    alerts = read_triage_input(args)
+    warn_about_mock(bench.investigator.client, bench.judge.client)
     if args.trace_dir:
-        open_trace(args.trace_dir, {**bench.meta, "live": True, "adapter_spec": args.adapter, "command": " ".join(sys.argv), **extra})
+        open_trace(args.trace_dir, meta)
     if args.audit_queue:
         check_appendable(args.audit_queue)
     with futures.ThreadPoolExecutor(args.workers) as pool:
         for job in futures.as_completed([pool.submit(triage_alert, cleaned(alert), bench) for alert in alerts]):
             deliver(args, *job.result())
     return 0
+
+
+def live_auditor(args, bench):
+    audit.sample_size(args.audit_rate, 0)
+    if parse_duration(args.audit_delay) <= timedelta(0):
+        raise UsageError("--audit-delay must be greater than 0")
+    if args.audit_max_turns < 1:
+        raise UsageError("--audit-max-turns must be >= 1")
+    exclude = tuple(split_list(args.audit_exclude_actions))
+    if exclude and not getattr(bench.adapter, "supports_exclusion", False):
+        raise UsageError(f"--audit-exclude-actions: {type(bench.adapter).__name__} cannot hide events before a query runs (the jsonl replay adapter can)")
+    spec = audit_spec(args.audit_model or args.model, args.models, {"max_tokens": args.audit_max_tokens})
+    if args.base_url and (not args.audit_model or (spec["provider"] == bench.investigator.client.spec["provider"] and not spec.get("base_url"))):
+        spec["base_url"] = args.base_url
+    system = audit.build_system(read_optional(args.audit_prompt), read_optional(args.contract), args.audit_max_turns)
+    return watch.Auditor(bench.adapter, make_client(spec), system, args.audit_rate, args.audit_delay, args.audit_seed, args.audit_max_turns,
+                         args.audit_max_tokens, exclude, args.audit_exclude_field, args.workers, bench.meta["model"])
+
+
+def watch_delivery(args, state):
+    delay = parse_duration(args.audit_delay)
+
+    def deliver_live(decision, case):
+        attempt(watch.DECISIONS, state.append, watch.DECISIONS, decision)
+        if case is not None:
+            attempt(watch.CASES, state.append, watch.CASES, case)
+        if decision["audit_eligible"] and audit.sampled(args.audit_seed, decision["alert_id"], args.audit_rate):
+            attempt(watch.QUEUE, state.append, watch.QUEUE, queue_record(case, decision, delay))
+        attempt("printing the decision", lambda: print(json.dumps(decision, default=str), flush=True))
+        if args.on_decision:
+            attempt("--on-decision", run_hook, args.on_decision, decision)
+    return deliver_live
+
+
+def cmd_watch(args):
+    interval = parse_duration(args.interval).total_seconds()
+    if interval < 0:
+        raise UsageError("--interval must not be negative")
+    max_ticks = 1 if args.once else args.max_ticks
+    if max_ticks is not None and max_ticks < 1:
+        raise UsageError("--max-ticks must be >= 1")
+    bench, meta = live_bench(args)
+    auditor = live_auditor(args, bench)
+    warn_about_mock(bench.investigator.client, bench.judge.client, *([auditor.client] if args.audit_rate else []))
+    poll = watch.command_source(args.poll_cmd, note) if args.poll_cmd else watch.file_source(args.alerts)
+    with watch.State(args.state_dir).locked() as state:
+        open_trace(args.state_dir, meta)
+        state.load()
+        loop = watch.Watch(state, poll, lambda alert: triage_alert(cleaned(alert), bench), watch_delivery(args, state), auditor, args.workers, note)
+        try:
+            failures = loop.run(interval, max_ticks)
+        except KeyboardInterrupt:
+            note("[watch] stopped; run the same command to resume")
+            return 130
+    return 1 if args.once and failures else 0
 
 
 def read_optional(path):
@@ -856,6 +920,34 @@ def build_parser():
     p.add_argument("--audit-queue", help="append auto-closed cases to this JSONL file for a delayed audit")
     p.add_argument("--on-decision", help="shell command run once per decision, with the Decision JSON on stdin")
     p.set_defaults(func=cmd_triage)
+
+    p = sub.add_parser("watch", help="poll for new alerts around the clock, triage each once, and run due delayed audits")
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--poll-cmd", help='shell command run each tick; prints new alerts as a JSON list, {"alerts": [...]} or JSONL. '
+                                           "$WATCH_SINCE holds the latest alert time seen (unset on the first run)")
+    source.add_argument("--alerts", help="a JSONL file of alerts, read again each tick")
+    siem(p)
+    p.add_argument("--contract", default=DEFAULT_CONTRACT, help="default config/adapter_contract.md")
+    verification(p)
+    investigator_model(p)
+    staged_engine(p)
+    p.add_argument("--window", default="now", help='investigation clock: "now" (default), or alert time + a duration such as 90m')
+    p.add_argument("--workers", type=int, default=4, help="alerts triaged, or closes audited, at once (default 4)")
+    p.add_argument("--on-decision", help="shell command run once per new alert, with the Decision JSON on stdin")
+    p.add_argument("--state-dir", default=os.path.join("runs", "watch"), help="plain files that survive a restart: seen alerts, decisions, traces, audits (default runs/watch)")
+    p.add_argument("--interval", default="30s", help="time from the start of one tick to the start of the next (default 30s)")
+    p.add_argument("--max-ticks", type=int, help="stop after this many ticks; default: run until stopped")
+    p.add_argument("--once", action="store_true", help="one tick, for cron; exit 1 if the poll failed")
+    p.add_argument("--audit-rate", type=float, default=0.0, help="fraction of auto-closes audited later (default 0.0; 0.20 is a good start)")
+    p.add_argument("--audit-delay", default=audit.DEFAULT_DELAY, help="audit clock = triage clock + this (default 6h)")
+    p.add_argument("--audit-model", help="auditor profile; default --model. Use a different, stronger model family")
+    p.add_argument("--audit-prompt", default=DEFAULT_AUDIT_PROMPT)
+    p.add_argument("--audit-max-turns", type=int, default=audit.DEFAULT_TURNS)
+    p.add_argument("--audit-max-tokens", type=int)
+    p.add_argument("--audit-seed", default=audit.DEFAULT_SEED)
+    p.add_argument("--audit-exclude-actions", help="comma-separated actions hidden from the auditor after the initial close (replayed data only)")
+    p.add_argument("--audit-exclude-field", default=audit.DEFAULT_EXCLUDE_FIELD)
+    p.set_defaults(func=cmd_watch)
     return parser
 
 

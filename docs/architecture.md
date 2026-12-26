@@ -2,7 +2,7 @@
 
 **It tests whether an AI can be trusted to close security alerts.** You give it alerts your team has already resolved. The AI investigates each one again without seeing the answer, and you get a score: how many real attacks it would have closed, and how many harmless alerts it would have passed to a person.
 
-The same AI and the same checks can also decide live alerts one at a time (`triage`, section 5). Either way the tool only reads your logs and prints a decision. It changes nothing in your systems, and it is not an app: no server, no database, no screen. It translates between any log tool and any AI.
+The same AI and the same checks can also decide live alerts, one at a time (`triage`) or around the clock (`watch`, section 5). Either way the tool only reads your logs and prints a decision. It changes nothing in your systems, and it is not an app: no server, no database, no screen. It translates between any log tool and any AI.
 
 **How to read the diagrams**
 
@@ -87,6 +87,7 @@ It closes all 6, so it misses the 3 attacks, and the second look reopens those 3
 |---|---|
 | `probe` | checks that a log tool answers, that writes are refused and that timestamps are readable; can draft the data guide |
 | `triage` | decides live alerts, prints one Decision JSON per alert, keeps no state of its own |
+| `watch` | runs `triage` in a loop: polls for new alerts, decides each once, audits a sample of the closes later; its state is plain files in `--state-dir` |
 | `replay` | runs old, resolved alerts and scores the result |
 | `audit` | investigates a sample of closed alerts again with later logs |
 | `mutate` | turns resolved alerts into a larger test set of new attacks and harmless look-alikes, in the same log format |
@@ -118,6 +119,8 @@ The exit code is 0 even when alerts fail, because each failure is a decision for
 
 For the later audit, run `audit runs/live` a few hours afterwards, or move the queue file to `<folder>/cases.jsonl` and run `audit <folder>` with `--adapter`, `--contract` and `--model`. Each queued alert has an `audit_due` time, 6 hours after its decision clock. The audit clock is alert time plus `--delay`, so raise `--delay` for alerts that were already hours old when they were triaged; the audit refuses a clock that is not later than the first one.
 
+**Around the clock.** `watch --poll-cmd '<command>'` does all of this in one process and sets each audit clock to the triage clock plus `--audit-delay`. The scripts it needs and the files it keeps are in `AGENTS.md`, step 6.
+
 ## 6. What is not automatic yet
 
 | You still have to | Today |
@@ -126,7 +129,7 @@ For the later audit, run `audit runs/live` a few hours afterwards, or move the q
 | Connect a live SIEM | write a small command for `cmd:`, or adapt a starter connector that has never run against a real SIEM |
 | Export alerts and the answer key | nothing exports them for you |
 | Choose an AI | edit `config/models.json` and add its credentials |
-| Run it continuously | your own scheduler or alert pipeline calls `triage` and `audit` |
+| Run it continuously | `watch` is the loop; you write the command that lists new alerts, and a supervisor or cron keeps it running |
 | Act on a decision | `--on-decision` hands it to your own command |
 
 If the AI cannot be reached, every alert goes to a person, so the score shows 0 missed attacks. Check the error count (`backend-err`) before trusting a result.
@@ -213,6 +216,7 @@ Run as `python3 -m harness <command>`.
 | `schema` | `cmd_schema` | list what an adapter can discover about its data |
 | `probe` | `cmd_probe` | check an adapter and a contract's example query, draft a contract; exit 1 on a problem |
 | `triage` | `cmd_triage` | decide live alerts, one Decision JSON each |
+| `watch` | `cmd_watch` | poll, triage new alerts once, run due audits, repeat; the loop and its state files are in `watch.py` |
 | `mutate` | `cmd_mutate` | generate attacks and hard benign twins from a labelled corpus |
 
 | Helper | Purpose |
@@ -222,6 +226,7 @@ Run as `python3 -m harness <command>`.
 | `staged_parts`, `run_staged` | build the investigator and judge clients, run `replay --engine staged` |
 | `alerts_in`, `read_triage_input`, `cleaned` | read live alerts from a file or stdin, drop disposition fields |
 | `deliver`, `attempt`, `run_hook`, `queue_record`, `open_trace`, `append_line`, `check_appendable` | print a decision, then trace, queue and hook it; a failure there is a warning |
+| `live_bench`, `live_auditor`, `watch_delivery`, `warn_about_mock` | setup shared by `triage` and `watch`, the auditor for `watch`, what happens to each decision |
 | `make_adapters_importable`, `require_contract`, `default_verify` | shared command setup |
 | `run_audit`, `emit_audit`, `audit_progress` | run, print and report audit progress |
 | `emit_score`, `truth_for`, `verify_label` | write `summary.json`, find the truth file, name a run's verify mode |

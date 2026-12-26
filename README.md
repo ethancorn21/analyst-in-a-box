@@ -6,16 +6,18 @@ The harness hands each historical alert to an agent that investigates it by writ
 
 **Recommended workflow: autonomous triage + 20% random retroactive audit.** Real-time detection and triage quality live entirely in the primary agent (not in brittle field regexes, and not in an inline same-model reviewer that shares its blind spots). The retroactive audit is **an audit, not a real-time defense layer**: catching an attack 6 hours later is useful cleanup, but its primary job is giving you an honest, continuously updated measurement of close accuracy and surfacing blind spots for engineering fixes. In production the auditor should be a different, stronger model family.
 
-Point a work agent at [`AGENTS.md`](AGENTS.md) to run it in a new environment.
+Point a work agent at [`AGENTS.md`](AGENTS.md) to set it up in a new environment: first a read-only shadow test, then live triage around the clock.
 
 **This is not an app.** No server, no database, no UI, no connector catalogue: only the translation layer between any log tool and any model.
 
 ```bash
 python3 -m harness probe --adapter 'cmd:./query_siem.sh' --sample-query '<a read-only query>' --write-contract config/adapter_contract.md
 cat alert.json | python3 -m harness triage --alert - --adapter 'cmd:./query_siem.sh' --model gemini --judge-model claude-cli
+python3 -m harness watch --poll-cmd './poll_alerts.sh' --adapter 'cmd:./query_siem.sh' --model gemini --judge-model claude-cli \
+  --on-decision './route_decision.sh' --state-dir runs/live --audit-rate 0.20 --audit-model claude
 ```
 
-`cmd:` runs your own command for each search (JSON on stdin, rows on stdout), `probe` checks it and drafts the contract, and `triage` prints one Decision JSON per live alert (`auto_close`, `escalate_tp` or `escalate_human`; every failure is `escalate_human`). Details: [`docs/architecture.md`](docs/architecture.md#5-the-translation-layer). Measure with `replay` on your own resolved alerts before you act on a live `auto_close`.
+`cmd:` runs your own command for each search (JSON on stdin, rows on stdout), `probe` checks it and drafts the contract, and `triage` prints one Decision JSON per live alert (`auto_close`, `escalate_tp` or `escalate_human`; every failure is `escalate_human`). `watch` is `triage` in a loop: it polls for new alerts, triages each one once, and audits a sample of the closes six hours later, with plain files in `--state-dir` as its only memory. Details: [`docs/architecture.md`](docs/architecture.md#5-the-translation-layer). Measure with `replay --engine staged` on your own resolved alerts before you act on a live `auto_close`.
 
 ## How it works
 
@@ -78,7 +80,7 @@ auditor model (--model, ideally another family; --max-turns 32 anti-loop cap)
 
 [`prompts/delayed-audit.md`](prompts/delayed-audit.md) names no vendor or field. The same read-only adapter, clamp, anti-loop turn cap and token cap apply, with the clamp moved to `audit_as_of`. `--exclude-actions a,b,c` hides events with those action values (`--exclude-field`, default `event.action`) stamped after each alert's initial close clock. It exists for synthetic benchmarks whose incident-response records (`incident_closed`, `host_contained`, ...) would otherwise hand the auditor the answer. The filter runs before the query, so aggregates do not count the hidden events either. The auditor's view up to the initial close is identical to the investigator's.
 
-The audit writes `audit_cases.jsonl` (full trace per audit), `audit_meta.json` (sample, clock, exclusion, model and prompt hashes) and `audit_summary.json`. `replay --audit-rate 0.20 [--audit-delay 6h] [--audit-model claude]` runs triage and retroactive audit in one command. In production, schedule `audit` a few hours after each triage batch.
+The audit writes `audit_cases.jsonl` (full trace per audit), `audit_meta.json` (sample, clock, exclusion, model and prompt hashes) and `audit_summary.json`. `replay --audit-rate 0.20 [--audit-delay 6h] [--audit-model claude]` runs triage and retroactive audit in one command. In production, `watch --audit-rate 0.20` queues and runs the audits itself; with `triage`, schedule `audit` a few hours after each batch.
 
 ## Quickstart
 
@@ -197,16 +199,18 @@ Breakdowns by `module`, `source`, `rule_id`, `severity` and truth `variant`. Thr
 AGENTS.md                          runbook for a work agent
 assets/alert-lifecycle.svg         animated alert lifecycle diagram (README.md)
 assets/harness-internals.svg       animated 3-layer harness internals diagram (README.md)
-prompts/universal-analyst.md       layer 1
+prompts/universal-analyst.md       layer 1 (--engine react)
+prompts/evidence-investigator.md   staged engine: searches the SIEM (triage, watch, replay --engine staged)
+prompts/dossier-judge.md           staged engine: decides from the retrieved rows
 templates/adapter-contract.template.md
 prompts/skeptic-verifier.md        layer 3 opt-in inline verifier prompt (--verify skeptic)
 prompts/delayed-audit.md           layer 4 delayed deep re-audit prompt (audit command)
 config/policy.yaml                 optional org guardrails (copy to policy.local.yaml)
 config/models.json                 model profiles (secrets by env var or file path only)
-harness/                           runner, audit, adapter base + JSONL replay, integrity, skeptic, policy, models, scorer, CLI
+harness/                           runner, staged engine, watch loop, audit, adapter base + JSONL replay, integrity, skeptic, policy, models, scorer, CLI
 adapters/template_siem.py          LogScale / Splunk / Sentinel / Elastic starting points
 benchmarks/                        5-module generator, soclab importer, and BENCHMARK_REPORT.md
 examples/sample_historical/        6-alert, 3-module sample with its contract and an example policy
 examples/crowdstrike-mixed-contract.md
-tests/                             345-test stdlib unittest suite (pytest also collects it)
+tests/                             374-test stdlib unittest suite (pytest also collects it)
 ```

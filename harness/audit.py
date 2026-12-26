@@ -53,6 +53,10 @@ def sample_key(seed, alert_id):
     return hashlib.sha256(f"{seed}:{alert_id}".encode()).hexdigest()
 
 
+def sampled(seed, alert_id, rate):
+    return int(sample_key(seed, alert_id)[:8], 16) / 2 ** 32 < rate
+
+
 def sample_size(rate, closed):
     if not 0 <= rate <= 1:
         raise AuditError(f"sample rate {rate}: use a fraction between 0 and 1")
