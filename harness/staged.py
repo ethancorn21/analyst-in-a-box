@@ -425,10 +425,11 @@ class Bench:
 
 
 def build_bench(adapter, investigator_client, judge_client, investigator_prompt_path, judge_prompt_path, contract_path, verifier,
-                config=None, dispatcher=None):
+                config=None, dispatcher=None, contract=None):
     config = config or StagedConfig()
     dispatcher = dispatcher or ActionDispatcher()
-    investigator_prompt, judge_prompt, contract = read_text(investigator_prompt_path), read_text(judge_prompt_path), read_text(contract_path)
+    investigator_prompt, judge_prompt = read_text(investigator_prompt_path), read_text(judge_prompt_path)
+    contract = read_text(contract_path) if contract is None else contract
     investigator = Role(investigator_client, investigator_system_text(investigator_prompt, contract))
     judge = Role(judge_client, judge_system_text(judge_prompt, contract))
     settings = asdict(config)

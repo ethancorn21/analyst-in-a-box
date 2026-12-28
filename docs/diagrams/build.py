@@ -216,14 +216,18 @@ def delayed_audit():
 
 TIERS = (
     ("what you run", (("__main__", "the commands", "you type"),)),
-    ("ways to run", (("staged", "investigator", "and judge"), ("audit", "second look at", "closed alerts"),
-                     ("scorer", "grades the", "results"), ("probe", "checks your", "connector"))),
-    ("evidence", (("dossier", "collects search", "results"),)),
+    ("ways to connect", (("mcp_server", "for agents", "with MCP"), ("http_server", "for agents", "with HTTP"))),
+    ("the box", (("box_session", "one case, start", "to decision"),)),
+    ("ways to run", (("staged", "investigator", "and judge"), ("watch", "polls around", "the clock"), ("mutate", "makes new", "test alerts"))),
+    ("around a run", (("dossier", "collects search", "results"), ("audit", "second look at", "closed alerts"),
+                      ("scorer", "grades the", "results"), ("probe", "checks your", "connector"))),
     ("main analyst", (("runner", "the default", "AI analyst"),)),
-    ("checks, SIEM", (("verify", "runs the", "close checks"), ("skeptic", "second AI", "reviewer"), ("adapter", "connects to", "your SIEM"))),
-    ("building blocks", (("integrity", "did the AI", "search?"), ("policy", "applies your", "rules"), ("models", "talks to the", "AI provider"),
-                         ("query", "searches the", "practice logs"), ("frame", "makes log text", "safe for AI"))),
-    ("helpers", (("clock", "times and", "cut-offs"), ("miniyaml", "reads settings", "files"))),
+    ("close checks", (("verify", "runs the", "close checks"),)),
+    ("each check", (("gates", "eight fixed", "close gates"), ("skeptic", "second AI", "reviewer"))),
+    ("building blocks", (("adapter", "connects to", "your SIEM"), ("integrity", "did the AI", "search?"), ("policy", "applies your", "rules"),
+                         ("models", "talks to the", "AI provider"))),
+    ("helpers", (("clock", "times and", "cut-offs"), ("query", "searches the", "practice logs"), ("frame", "makes log text", "safe for AI"),
+                 ("schema", "field names", "it looks for"), ("miniyaml", "reads settings", "files"))),
 )
 ASKS_A_MODEL = {"runner", "staged", "audit", "skeptic", "models"}
 
@@ -250,21 +254,22 @@ def check_tiers():
 
 def codebase():
     check_tiers()
-    d = Diagram("codebase", "Where each job lives in the code", 690, legend=False)
-    d.wire((14, 30), (14, 510))
+    below = 56 + 74 * len(TIERS)
+    d = Diagram("codebase", "Where each job lives in the code", below + 116, legend=False)
+    d.wire((14, 30), (14, below - 64))
     d.label(24, 14, "each file only uses files below it")
     for row, (title, modules) in enumerate(TIERS):
         y = 56 + 74 * row
         d.label(30, y + 4, title)
         for column, (name, *purpose) in enumerate(modules):
             d.node("llm" if name in ASKS_A_MODEL else "code", 188 + 126 * column, y, 120, name, *purpose, h=60)
-    d.label(30, 582, "inputs")
+    d.label(30, below + 8, "inputs")
     for column, (name, purpose) in enumerate((("prompts/", "included"), ("config/", "yours to edit"),
                                               ("data guide", "yours to write"), ("your data", "alerts, answers"))):
-        d.node("input", 188 + 140 * column, 578, 134, name, purpose, h=48)
+        d.node("input", 188 + 140 * column, below + 4, 134, name, purpose, h=48)
     for x, kind, text in ((30, "input", "input"), (150, "code", "software only"), (340, "llm", "asks an AI")):
-        d.over.append(shape(Node(kind, x + 18, 656, 36, 20)))
-        d.label(x + 44, 660, text)
+        d.over.append(shape(Node(kind, x + 18, below + 82, 36, 20)))
+        d.label(x + 44, below + 86, text)
     return d
 
 

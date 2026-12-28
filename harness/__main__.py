@@ -1,4 +1,5 @@
 import argparse
+import contextlib
 import concurrent.futures as futures
 import json
 import os
@@ -8,10 +9,14 @@ import sys
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
-from . import audit, mutate, probe, scorer, watch
+from . import __version__, audit, mutate, probe, scorer, watch
 from .adapter import AdapterError, load_adapter
+from .box_session import MIN_CONFIDENCE, AnalystBox, gate_payload
 from .clock import iso, parse_duration, parse_time
+from .gates import GateConfigError, evaluate_gates, gates_config
+from .http_server import BoxServer
 from .integrity import IntegrityConfigError, integrity_config
+from .mcp_server import run_stdio
 from .models import BackendError, audit_spec, make_client, resolve_spec, skeptic_spec, stage_spec
 from .policy import PolicyConfigError, evaluate as evaluate_policy, ignored_keys, leaf_values, load_policy, policy_hash
 from .runner import DISPOSITION_LANGUAGE, as_of_for, load_alerts, read_jsonl, replay, select_split, sha256_text, strip_leaks
@@ -431,27 +436,35 @@ def cmd_audit(args):
     return 0
 
 
-def build_verifier(args, spec):
+def chosen_gates(args):
+    return gates_config(args.min_successful_queries, args.require_raw_rows, args.min_confidence, args.require_subject_event)
+
+
+def build_verifier(args, spec, contract=None):
+    contract = read_optional(args.contract) if contract is None else contract
     integrity = integrity_config(args.min_successful_queries)
     policy_path = args.policy or (DEFAULT_POLICY if args.verify == "policy" else None)
+    if args.min_confidence is not None and args.verify != "gated" and not args.gates:
+        raise UsageError("--min-confidence is a gate setting: add --verify gated or --gates (a policy file has its own min_confidence)")
     if policy_path and args.verify == "autonomous":
-        raise UsageError("--policy with --verify autonomous: autonomous mode applies no policy; drop --verify or pass --verify policy or skeptic")
+        raise UsageError("--policy with --verify autonomous: autonomous mode applies no policy; drop --verify or pass --verify policy, gated or skeptic")
     policy = load_policy(policy_path) if policy_path else None
     for key in ignored_keys(policy_path):
         print(f"note: {policy_path}: ignoring legacy gate key {key!r}", file=sys.stderr)
     extra = {"policy_path": policy_path}
     skeptic = None
+    gates = chosen_gates(args) if args.verify == "gated" or args.gates else None
     if args.verify == "skeptic":
+        if spec is None and not args.skeptic_model:
+            raise UsageError("--verify skeptic needs --skeptic-model or --model")
         chosen = skeptic_spec(spec, args.skeptic_model, args.models, {"max_tokens": args.skeptic_max_tokens})
         with open(args.skeptic_prompt, encoding="utf-8") as handle:
             prompt = handle.read()
-        with open(args.contract, encoding="utf-8") as handle:
-            contract = handle.read()
         system = skeptic_system(prompt, contract)
         skeptic = Skeptic(make_client(chosen), system, args.skeptic_max_tokens)
         extra["skeptic_prompt"] = {"path": args.skeptic_prompt, "sha256": sha256_text(prompt)}
         extra["skeptic_system_sha256"] = sha256_text(system)
-    return Verifier(args.verify, integrity, policy, skeptic, args.max_followups), extra
+    return Verifier(args.verify, integrity, policy, skeptic, args.max_followups, gates, contract), extra
 
 
 def emit_score(run_dir, cases, truth, args, write=True):
@@ -534,6 +547,8 @@ def verify_label(meta):
     if not state:
         return f"legacy gate {(meta.get('gate') or {}).get('config_hash', '?')}" if meta.get("gate") else "?"
     label = state.get("mode", "?")
+    if state.get("gates") and state.get("mode") != "gated":
+        label += " + gates"
     if state.get("skeptic_model"):
         label += f" ({state['skeptic_model'].get('name', '?')})"
     if state.get("policy"):
@@ -605,6 +620,11 @@ def cmd_show(args):
     state = case.get("verification") or {}
     if state.get("integrity") and not state["integrity"]["passed"]:
         print(f"INTEGRITY: {state['integrity']['reason']}")
+    gates = state.get("gates")
+    if gates and gates["passed"]:
+        print(f"GATES: all {len(gates['checks'])} checks passed")
+    for name in (gates or {}).get("failed") or ():
+        print(f"GATES: {name}{' [red line]' if gates['checks'][name]['red_line'] else ''}: {gates['checks'][name]['reason']}")
     for reason in (state.get("policy") or {}).get("reasons") or ():
         print(f"POLICY: {reason}")
     for number, verdict in enumerate(state.get("skeptic") or (), 1):
@@ -619,28 +639,29 @@ def cmd_show(args):
     return 0
 
 
-def cmd_check_policy(args):
-    cases, meta = scorer.load_run(args.run_dir)
-    config = load_policy(args.policy)
+def recorded_proposal(case):
+    return {"verdict": "false_positive", "confidence": case.get("confidence"), "reason": case.get("model_reason")}
+
+
+def replay_closes(args, cases, layer, evaluate):
     replayed = []
     for case in cases:
         if "alert" not in case:
             raise UsageError(f"{args.run_dir}: cases lack the alert record; re-run replay with this harness version")
         new = dict(case)
         if case["outcome"] == "closed":
-            proposal = {"verdict": "false_positive", "confidence": case.get("confidence"), "reason": case.get("model_reason")}
-            result = evaluate_policy(case["alert"], proposal, config)
+            result = evaluate(case)
             if not result["passed"]:
-                state = {**(case.get("verification") or {}), "policy": result, "vetoed": True, "veto_by": "policy", "veto_reason": "; ".join(result["reasons"])}
+                state = {**(case.get("verification") or {}), layer: result, "vetoed": True, "veto_by": layer, "veto_reason": "; ".join(result["reasons"])}
                 new.update(verification=state, final_verdict="unknown", outcome="escalated")
         replayed.append(new)
+    return replayed
+
+
+def report_closes(args, cases, replayed, meta, label):
     truth = truth_for(args.run_dir, meta, args.truth)
-    none = scorer.score(scorer.unverified(cases), truth, args.w_miss, args.human_minutes)
-    before = scorer.score(cases, truth, args.w_miss, args.human_minutes)
-    after = scorer.score(replayed, truth, args.w_miss, args.human_minutes)
-    none["_label"] = "investigator alone"
-    before["_label"] = f"recorded ({verify_label(meta)})"
-    after["_label"] = f"recorded + {os.path.basename(args.policy)} ({policy_hash(config)})"
+    none, before, after = [scorer.score(rows, truth, args.w_miss, args.human_minutes) for rows in (scorer.unverified(cases), cases, replayed)]
+    none["_label"], before["_label"], after["_label"] = "investigator alone", f"recorded ({verify_label(meta)})", f"recorded + {label}"
     fmt = output_format(args)
     if fmt in ("json", "csv", "markdown"):
         print(scorer.render([none, before, after], fmt, compare=True))
@@ -651,18 +672,129 @@ def cmd_check_policy(args):
         for old, new in zip(cases, replayed):
             if old["outcome"] != new["outcome"]:
                 print(f"  {new['alert_id']} ({truth[str(new['alert_id'])]['label']}): closed -> escalated; {new['verification']['veto_reason']}")
-    if args.write:
-        os.makedirs(args.write, exist_ok=True)
-        with open(os.path.join(args.write, "cases.jsonl"), "w", encoding="utf-8") as handle:
-            for case in replayed:
-                handle.write(json.dumps(case, default=str) + "\n")
-        with open(os.path.join(args.write, "run_meta.json"), "w", encoding="utf-8") as handle:
-            json.dump({**meta, "policy_replayed_from": args.run_dir, "policy_path": args.policy, "policy": {"hash": policy_hash(config), "config": config}}, handle, indent=1, default=str)
-        print(f"policy-replayed run written to {args.write}")
-    breaches = scorer.thresholds(after, **threshold_args(args))
+    return after
+
+
+def write_replayed(folder, replayed, meta, layer):
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, "cases.jsonl"), "w", encoding="utf-8") as handle:
+        for case in replayed:
+            handle.write(json.dumps(case, default=str) + "\n")
+    with open(os.path.join(folder, "run_meta.json"), "w", encoding="utf-8") as handle:
+        json.dump(meta, handle, indent=1, default=str)
+    print(f"{layer}-replayed run written to {folder}")
+
+
+def breach_code(args, summary):
+    breaches = scorer.thresholds(summary, **threshold_args(args))
     for breach in breaches:
         print(f"THRESHOLD BREACH: {breach}", file=sys.stderr)
     return 1 if breaches else 0
+
+
+def cmd_check_policy(args):
+    cases, meta = scorer.load_run(args.run_dir)
+    config = load_policy(args.policy)
+    replayed = replay_closes(args, cases, "policy", lambda case: evaluate_policy(case["alert"], recorded_proposal(case), config))
+    after = report_closes(args, cases, replayed, meta, f"{os.path.basename(args.policy)} ({policy_hash(config)})")
+    if args.write:
+        write_replayed(args.write, replayed, {**meta, "policy_replayed_from": args.run_dir, "policy_path": args.policy,
+                                              "policy": {"hash": policy_hash(config), "config": config}}, "policy")
+    return breach_code(args, after)
+
+
+def cmd_check_gates(args):
+    cases, meta = scorer.load_run(args.run_dir)
+    config = chosen_gates(args)
+    contract_path = args.contract or (meta.get("contract") or {}).get("path")
+    if not contract_path or not os.path.exists(contract_path):
+        raise UsageError(f"{args.run_dir}: contract {contract_path!r} not found; pass --contract")
+    contract, policy = read_optional(contract_path), load_policy(args.policy) if args.policy else None
+    replayed = replay_closes(args, cases, "gates", lambda case: evaluate_gates(case["alert"], case["queries"], recorded_proposal(case), contract, policy,
+                                                                               case.get("as_of"), case.get("staged"), config))
+    after = report_closes(args, cases, replayed, meta, "gates")
+    if args.write:
+        write_replayed(args.write, replayed, {**meta, "gates_replayed_from": args.run_dir, "gates": config}, "gate")
+    return breach_code(args, after)
+
+
+def box_contract(path):
+    if path:
+        require_contract(path)
+    elif os.path.exists(DEFAULT_CONTRACT):
+        path = DEFAULT_CONTRACT
+    return path, read_optional(path) or ""
+
+
+def cmd_gate(args):
+    path, contract = box_contract(args.contract)
+    policy = load_policy(args.policy) if args.policy else None
+    args.min_confidence = MIN_CONFIDENCE if args.min_confidence is None else args.min_confidence
+    payload = json_or_none(sys.stdin.read() if args.input == "-" else read_optional(args.input))
+    result = gate_payload(payload, contract, policy, chosen_gates(args), args.window)
+    print(json.dumps(result, indent=1, default=str))
+    return 0 if result["action"] == "auto_close" else 1
+
+
+def run_box(args, serve):
+    make_adapters_importable()
+    path, contract = box_contract(args.contract)
+    args.verify = args.verify or "gated"
+    if args.min_confidence is None and (args.verify == "gated" or args.gates):
+        args.min_confidence = MIN_CONFIDENCE
+    if args.model and not args.adapter:
+        raise UsageError("--model runs auto_triage, which also needs --adapter")
+    spec = resolve_spec(args.model, args.models, {"base_url": args.base_url, "max_tokens": args.max_tokens}) if args.model else None
+    adapter = load_adapter(args.adapter, options_from(args.adapter_opt)) if args.adapter else None
+    make_bench = None
+    if spec:
+        investigator, judge, config = staged_parts(args, spec)
+        warn_about_mock(investigator, judge)
+
+        def make_bench(text, verifier):
+            return build_bench(adapter, investigator, judge, args.investigator_prompt, args.judge_prompt, path, verifier, config, contract=text)
+    source = watch.command_source(args.poll_cmd, note) if args.poll_cmd else watch.file_source(args.alerts) if args.alerts else None
+    on_decision = (lambda decision: run_hook(args.on_decision, decision)) if args.on_decision else None
+    with watch.State(args.state_dir).locked() if args.state_dir else contextlib.nullcontext():
+        box = AnalystBox(contract, adapter, lambda text: build_verifier(args, spec, text)[0], make_bench, source, args.window, args.state_dir,
+                         on_decision, args.audit_rate, args.audit_delay, note=note)
+        if args.state_dir:
+            open_trace(args.state_dir, {**(box.bench.meta if box.bench else {"engine": "box", "model": {"name": "external-agent"}}), "live": True,
+                                        "harness_version": __version__, "started": iso(datetime.now(timezone.utc)), "adapter_spec": args.adapter,
+                                        "contract": {"path": path, "sha256": sha256_text(contract)}, "verification": box.verifier.describe(),
+                                        "command": " ".join(sys.argv)})
+        for warning in box.warnings():
+            note(f"warning: {warning}")
+        try:
+            return serve(box)
+        except KeyboardInterrupt:
+            return 130
+
+
+def cmd_mcp(args):
+    return run_box(args, lambda box: run_stdio(box, note))
+
+
+def bearer_token(name):
+    if not name:
+        return None
+    token = os.environ.get(name, "").strip()
+    if not token:
+        raise UsageError(f"--token-env {name}: that environment variable is empty or not set")
+    return token
+
+
+def cmd_serve(args):
+    token = bearer_token(args.token_env)
+    if args.public_url and not re.match(r"https?://[^/\s]+", args.public_url):
+        raise UsageError("--public-url must start with http:// or https://")
+
+    def serve(box):
+        with BoxServer(box, args.host, args.port, token, args.public_url, note) as server:
+            note(f"serving http://{server.address()} (OpenAPI at /openapi.json, SKILL.md at /, {'bearer token required' if token else 'this machine only'})")
+            server.serve_forever()
+        return 0
+    return run_box(args, serve)
 
 
 def cmd_validate(args):
@@ -737,7 +869,8 @@ def cmd_mutate(args):
     return 0
 
 
-ADAPTER_HELP = "mock | jsonl:<events.jsonl> | cmd:<shell command> | <module>:<Class>"
+ADAPTER_HELP = ("mock | jsonl:<events.jsonl> | cmd:<shell command> | splunk, sentinel, elastic or logscale (URL and token from the environment, "
+                "or splunk:https://...) | <module>:<Class>")
 
 
 def build_parser():
@@ -753,15 +886,25 @@ def build_parser():
         p.add_argument("--adapter", required=True, help=ADAPTER_HELP)
         p.add_argument("--adapter-opt", action="append", help="key=value passed to the adapter constructor (repeatable)")
 
+    def gate_settings(p, floor="0.0"):
+        p.add_argument("--min-confidence", type=float, help=f"gates: refuse a close below this confidence (default {floor})")
+        p.add_argument("--require-raw-rows", action=argparse.BooleanOptionalAction, default=True,
+                       help="gates: a close needs at least one whole raw record, not only counts (default on)")
+        p.add_argument("--require-subject-event", action="store_true",
+                       help="gates: a close needs the alert's own event (event_ids) among the retrieved raw rows (default off)")
+
     def verification(p):
         p.add_argument("--verify", choices=MODES, default=None,
                        help="autonomous (default): trust the investigator, integrity check only; pair it with the delayed audit (--audit-rate or the audit command). "
+                            "gated: integrity plus deterministic close gates that need no model (harness/gates.py). "
                             "policy: integrity plus --policy guardrails (the default when --policy is given); skeptic: an inline verifier agent must confirm every close")
         p.add_argument("--skeptic-model", help="profile or provider:model for the verifier; default the profile's skeptic_model, else --model")
         p.add_argument("--skeptic-prompt", default=DEFAULT_SKEPTIC_PROMPT)
         p.add_argument("--skeptic-max-tokens", type=int)
+        gate_settings(p)
+        p.add_argument("--gates", action="store_true", help="also run the deterministic close gates with another --verify mode, such as skeptic")
         p.add_argument("--max-followups", type=int, default=1, help="verifier follow-up questions per alert (each adds up to 3 investigator replies)")
-        p.add_argument("--policy", help="org guardrails YAML (config/policy.yaml); used by --verify policy, optional with skeptic")
+        p.add_argument("--policy", help="org guardrails YAML (config/policy.yaml); used by --verify policy, optional with gated and skeptic")
         p.add_argument("--min-successful-queries", type=int, help="integrity: successful queries a close needs (default 1)")
 
     def investigator_model(p):
@@ -868,6 +1011,18 @@ def build_parser():
     scoring(p)
     p.set_defaults(func=cmd_check_policy)
 
+    p = sub.add_parser("check-gates", help="replay the deterministic close gates offline on a recorded run")
+    p.add_argument("run_dir")
+    p.add_argument("--contract", help="default: the contract the run used")
+    p.add_argument("--policy", help="org guardrails YAML; only its domain lists are read here (check-policy replays the rest)")
+    gate_settings(p)
+    p.add_argument("--min-successful-queries", type=int, help="successful queries a close needs (default 1)")
+    p.add_argument("--truth")
+    p.add_argument("--write", help="write the gate-replayed run to this directory")
+    p.add_argument("--format", choices=scorer.FORMATS, default="text")
+    scoring(p)
+    p.set_defaults(func=cmd_check_gates)
+
     p = sub.add_parser("validate", help="check an export for leakage and coverage before replaying")
     p.add_argument("--alerts", required=True)
     p.add_argument("--truth")
@@ -921,6 +1076,45 @@ def build_parser():
     p.add_argument("--on-decision", help="shell command run once per decision, with the Decision JSON on stdin")
     p.set_defaults(func=cmd_triage)
 
+    p = sub.add_parser("gate", help="test one proposed decision against the close gates: JSON in, JSON out, no model and no SIEM access")
+    p.add_argument("input", nargs="?", default="-", help='file with {"alert": {...}, "queries": [{"query": "...", "rows": [...]}], '
+                                                         '"proposal": {"verdict": "...", "confidence": 0.9, "reason": "... [Q1]"}}; default: stdin')
+    p.add_argument("--contract", help="default config/adapter_contract.md when it exists; a contract inside the input wins")
+    p.add_argument("--policy", help="org guardrails YAML, applied after the gates")
+    gate_settings(p, f"{MIN_CONFIDENCE:.2f}")
+    p.add_argument("--min-successful-queries", type=int, help="successful queries a close needs (default 1)")
+    p.add_argument("--window", default="now", help='investigation clock when the input has no as_of: "now" (default), or alert time + a duration')
+    p.set_defaults(func=cmd_gate)
+
+    def box_server(p):
+        p.add_argument("--adapter", help=f"optional SIEM connection for query_siem; without it, agents search with their own tools. {ADAPTER_HELP}")
+        p.add_argument("--adapter-opt", action="append", help="key=value passed to the adapter constructor (repeatable)")
+        p.add_argument("--contract", help="default config/adapter_contract.md when it exists; agents can also set one")
+        source = p.add_mutually_exclusive_group()
+        source.add_argument("--alerts", help="a JSONL file of alerts for list_alerts, read again on each call")
+        source.add_argument("--poll-cmd", help="shell command that prints open alerts for list_alerts")
+        verification(p)
+        investigator_model(p)
+        staged_engine(p)
+        p.set_defaults(model=None)
+        p.add_argument("--window", default="now", help='investigation clock: "now" (default), or alert time + a duration such as 90m')
+        p.add_argument("--state-dir", help="keep decisions, traces and the audit queue here; decided alerts stay decided after a restart")
+        p.add_argument("--on-decision", help="shell command run once per decision, with the Decision JSON on stdin")
+        p.add_argument("--audit-rate", type=float, default=audit.DEFAULT_RATE, help="fraction of auto-closes marked for a delayed audit (default 0.20)")
+        p.add_argument("--audit-delay", default=audit.DEFAULT_DELAY, help="audit clock = triage clock + this (default 6h)")
+
+    p = sub.add_parser("mcp", help="serve the box to an MCP client over stdio (--verify gated and a 0.80 confidence floor by default)")
+    box_server(p)
+    p.set_defaults(func=cmd_mcp)
+
+    p = sub.add_parser("serve", help="serve the box over HTTP with an OpenAPI 3.1 description (same defaults as mcp)")
+    box_server(p)
+    p.add_argument("--host", default="127.0.0.1", help="default 127.0.0.1; any other address needs --token-env")
+    p.add_argument("--port", type=int, default=8787, help="default 8787; 0 picks a free port")
+    p.add_argument("--token-env", help="name of the environment variable that holds the bearer token clients must send")
+    p.add_argument("--public-url", help="the URL clients use, for the OpenAPI servers entry, when behind a proxy or tunnel")
+    p.set_defaults(func=cmd_serve)
+
     p = sub.add_parser("watch", help="poll for new alerts around the clock, triage each once, and run due delayed audits")
     source = p.add_mutually_exclusive_group(required=True)
     source.add_argument("--poll-cmd", help='shell command run each tick; prints new alerts as a JSON list, {"alerts": [...]} or JSONL. '
@@ -955,7 +1149,7 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (UsageError, AdapterError, BackendError, PolicyConfigError, IntegrityConfigError, audit.AuditError, ValueError, OSError) as error:
+    except (UsageError, AdapterError, BackendError, PolicyConfigError, IntegrityConfigError, GateConfigError, audit.AuditError, ValueError, OSError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
 

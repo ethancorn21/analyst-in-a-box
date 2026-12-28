@@ -21,6 +21,7 @@ ALIASES = {
     "needs_investigation": "unknown", "uncertain": "unknown", "inconclusive": "unknown",
 }
 REQUIRED = ("alert_id", "time", "module", "rule_id")
+CLOSE_CLAIMS = ("red_lines", "citations", "attribution_basis", "gate_checks")
 LEAK_KEYS = {
     "disposition", "resolution", "resolution_notes", "resolved", "resolved_at", "resolved_by", "verdict", "status", "state",
     "closed", "closed_at", "closed_by", "close_reason", "closure_reason", "analyst_notes", "notes", "comments", "assignee",
@@ -197,7 +198,7 @@ def new_case(alert, alert_time, as_of, mode):
 
 def propose(case, alert, obj, verdict, turn, verifier):
     proposal = {"verdict": verdict, "confidence": obj.get("confidence"), "reason": str(obj.get("reason", ""))[:1200],
-                "after_queries": len(case["queries"]), "turn": turn}
+                "after_queries": len(case["queries"]), "turn": turn, **{key: obj[key] for key in CLOSE_CLAIMS if obj.get(key) not in (None, "", [], {})}}
     case["proposals"].append(proposal)
     case.update(model_verdict=verdict, model_reason=proposal["reason"], confidence=proposal["confidence"])
     if verdict != "false_positive":

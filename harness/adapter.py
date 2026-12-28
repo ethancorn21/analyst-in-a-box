@@ -22,6 +22,9 @@ DEFAULT_TIMEOUT = 120
 STDERR_CHARS = 500
 TIMESTAMP_FIELDS = ("@timestamp", "timestamp", "_time", "time", "TimeGenerated", "event.created")
 
+SIEM_SHORTHANDS = {"splunk": "SplunkAdapter", "sentinel": "SentinelAdapter", "elastic": "ElasticAdapter", "logscale": "LogScaleAdapter"}
+URL = re.compile(r"(?i)https?://")
+
 
 class AdapterError(ValueError):
     pass
@@ -277,8 +280,20 @@ class MockSIEMAdapter(SIEMAdapter):
         return self.default
 
 
+def siem_shorthand(spec, options):
+    name, _, rest = spec.partition(":")
+    if name not in SIEM_SHORTHANDS or rest and name != "sentinel" and not URL.match(rest):
+        return None
+    if rest:
+        options["base_url" if URL.match(rest) else "workspace_id"] = rest
+    return getattr(importlib.import_module("adapters.template_siem"), SIEM_SHORTHANDS[name])(**options)
+
+
 def load_adapter(spec, options=None):
     options = dict(options or {})
+    named = siem_shorthand(spec, options)
+    if named is not None:
+        return named
     if spec == "mock":
         return MockSIEMAdapter(**options)
     if spec.startswith("jsonl:"):
@@ -286,7 +301,7 @@ def load_adapter(spec, options=None):
     if spec.startswith("cmd:"):
         return CommandSIEMAdapter(**{**options, "command": spec[len("cmd:"):]})
     if ":" not in spec:
-        raise AdapterError(f"adapter {spec!r}: use mock, jsonl:<events.jsonl>, cmd:<shell command>, or <module.path>:<ClassName>")
+        raise AdapterError(f"adapter {spec!r}: use mock, jsonl:<events.jsonl>, cmd:<shell command>, {', '.join(SIEM_SHORTHANDS)}, or <module.path>:<ClassName>")
     module_name, class_name = spec.rsplit(":", 1)
     try:
         module = importlib.import_module(module_name)

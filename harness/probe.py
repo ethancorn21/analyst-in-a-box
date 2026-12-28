@@ -3,8 +3,8 @@ from datetime import datetime, timedelta, timezone
 
 from .adapter import AdapterError, describe_rows
 from .clock import iso, parse_duration
-from .dossier import strip_comments
 from .query import flatten
+from .schema import NOT_EVENT_IDS, SHARED_KEYS, key_of, strip_comments
 
 WRITE_QUERIES = ("* | delete", ".drop table events", "DELETE FROM events")
 EXAMPLE = re.compile(r"^\s*(?:[-*]\s*)?Example[^:`\n]*:\s*(`+)(.+?)\1", re.I | re.M)
@@ -18,23 +18,6 @@ CANDIDATES_SHOWN = 4
 PLACEHOLDER = re.compile(r"\{\{.*?\}\}")
 MODULE_ROW = "| {{module id"
 EVENT_TYPE_FIELDS = ("event.action", "event.type", "event.category", "eventType", "operationName", "Operation")
-NOT_EVENT_IDS = ("EventID", "EventId")
-SHARED_KEYS = {
-    "event id": ("event.id", "event_id", "eventId", "alert.id", "uuid", "id", "_id"),
-    "principal": ("user.name", "user.email", "actor.user.name", "userPrincipalName", "account.name", "user.id", "user"),
-    "asset": ("device.id", "host.id", "agent.id", "instance.id", "workload.id", "host.name", "hostname", "computerName"),
-    "session": ("session.id", "token.id", "session"),
-    "origin": ("source.ip", "client.ip", "src_ip", "ipAddress", "sourceIPAddress", "client.address"),
-    "client": ("user_agent.original", "userAgent", "process.name", "application.name", "client.name"),
-    "resource": ("resource.name", "resource.id", "file.path", "object.name", "setting.name"),
-    "target": ("target.user.name", "target.resource", "target.name", "target.host", "target.id"),
-    "destination": ("destination.domain", "destination.ip", "share.recipient", "destination.address", "dest_ip"),
-    "authorization record": ("ticket.id", "change.id", "change.reference", "approval.id", "ticket.requester", "ticket.approver"),
-}
-
-
-def key_of(name):
-    return re.sub(r"[^a-z0-9]", "", name.lower())
 
 
 def clean_name(value):

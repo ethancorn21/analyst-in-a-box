@@ -2,7 +2,7 @@
 
 **It tests whether an AI can be trusted to close security alerts.** You give it alerts your team has already resolved. The AI investigates each one again without seeing the answer, and you get a score: how many real attacks it would have closed, and how many harmless alerts it would have passed to a person.
 
-The same AI and the same checks can also decide live alerts, one at a time (`triage`) or around the clock (`watch`, section 5). Either way the tool only reads your logs and prints a decision. It changes nothing in your systems, and it is not an app: no server, no database, no screen. It translates between any log tool and any AI.
+The same AI and the same checks can also decide live alerts, one at a time (`triage`) or around the clock (`watch`, section 5). Either way the tool only reads your logs and prints a decision. It changes nothing in your systems, and there is no database, no screen and nothing to install beyond Python. It translates between any log tool and any AI. Other AI agents can use the same checks through a single instruction file (`SKILL.md`), an MCP server, an HTTP server or a one-shot command (section 6).
 
 **How to read the diagrams**
 
@@ -35,7 +35,7 @@ A new SIEM needs a new data guide and a SIEM connector. The AI's instructions st
 - **The AI does the investigating.** It decides what to search, reads what comes back and searches again until it can decide, up to 24 turns by default.
 - **Software runs each search.** Searches are read-only and cannot see anything logged after the cut-off.
 - **Any SIEM.** The data guide tells the AI what your logs look like and how to search them.
-- **Closing has to be earned.** Only "harmless" can close an alert, and only if every check that is turned on passes. Anything unclear or broken goes to a person. The optional second reviewer can send one question back to the AI analyst before it agrees.
+- **Closing has to be earned.** Only "harmless" can close an alert, and only if every check that is turned on passes. The strictest software setting is `--verify gated`: eight fixed checks on the rows that were found. Anything unclear or broken goes to a person. The optional second reviewer can send one question back to the AI analyst before it agrees.
 
 | | AI closed it | AI passed it to a person |
 |---|---|---|
@@ -85,6 +85,7 @@ It closes all 6, so it misses the 3 attacks, and the second look reopens those 3
 
 | Command | What it does |
 |---|---|
+| `gate`, `mcp`, `serve` | let an outside agent use the checks (section 6) |
 | `probe` | checks that a log tool answers, that writes are refused and that timestamps are readable; can draft the data guide |
 | `triage` | decides live alerts, prints one Decision JSON per alert, keeps no state of its own |
 | `watch` | runs `triage` in a loop: polls for new alerts, decides each once, audits a sample of the closes later; its state is plain files in `--state-dir` |
@@ -121,12 +122,42 @@ For the later audit, run `audit runs/live` a few hours afterwards, or move the q
 
 **Around the clock.** `watch --poll-cmd '<command>'` does all of this in one process and sets each audit clock to the triage clock plus `--audit-delay`. The scripts it needs and the files it keeps are in `AGENTS.md`, step 6.
 
-## 6. What is not automatic yet
+## 6. The box: other AI agents as the analyst
+
+In sections 1 to 5 the harness runs the AI. Here an outside agent (Claude, ChatGPT, Cursor, your own) does the investigating, and the harness keeps the evidence and rules on the close.
+
+```mermaid
+flowchart TD
+    AG["Any AI agent"] -->|"reads one link"| SK["SKILL.md"]
+    AG -->|MCP over stdio| M["mcp_server.py"]
+    AG -->|"HTTP, OpenAPI 3.1"| W["http_server.py"]
+    AG -->|"JSON on stdin"| GC["harness gate"]
+    M --> B["box_session.py: open case, numbered evidence, final decision"]
+    W --> B
+    B -->|"query_siem, with --adapter"| AD["adapter.py: read-only, clamped"]
+    B -->|"record_evidence: the agent's own rows"| DO["dossier.py: later rows dropped, text disarmed"]
+    AD --> DO
+    B --> V["verify.py"]
+    V --> G["gates.py: 8 fixed checks"]
+    GC --> G
+    G --> D["auto_close, escalate_tp or escalate_human"]
+```
+
+| Way in | Who enforces the gates | What it can still get wrong |
+|---|---|---|
+| `SKILL.md` alone | the agent, by following instructions | anything a model can misread |
+| `gate`, or `mcp` and `serve` with `record_evidence` | software, on the rows the agent hands over | an agent that leaves out or alters rows |
+| `mcp` and `serve` with `query_siem` | software, on rows the box fetched | an agent that never runs the telling search |
+| `auto_triage`, `triage`, `watch --verify gated` | software, with the harness running the whole case | an attack that leaves no mark the checks know |
+
+A decision is final. Submitting again, or opening a decided alert, is refused, so an agent cannot retry until a close gets through. Agents can test a proposal first with `evaluate_gates`; a proposal they then change is still judged on the same rows.
+
+## 7. What is not automatic yet
 
 | You still have to | Today |
 |---|---|
 | Write the data guide | `probe --write-contract` drafts it from `templates/adapter-contract.template.md`; a person checks and finishes it |
-| Connect a live SIEM | write a small command for `cmd:`, or adapt a starter connector that has never run against a real SIEM |
+| Connect a live SIEM | write a small command for `cmd:`, or try a starter connector (`--adapter splunk`, `sentinel`, `elastic`, `logscale`); none has run against a real SIEM |
 | Export alerts and the answer key | nothing exports them for you |
 | Choose an AI | edit `config/models.json` and add its credentials |
 | Run it continuously | `watch` is the loop; you write the command that lists new alerts, and a supervisor or cron keeps it running |
@@ -134,7 +165,7 @@ For the later audit, run `audit runs/live` a few hours afterwards, or move the q
 
 If the AI cannot be reached, every alert goes to a person, so the score shows 0 missed attacks. Check the error count (`backend-err`) before trusting a result.
 
-## 7. Codebase map
+## 8. Codebase map
 
 ![Where each job lives in the code](diagrams/codebase.svg)
 
@@ -149,6 +180,7 @@ analyst-in-a-box/
 ├── benchmarks/       corpus generator, importers, report
 ├── tests/            unittest suite
 ├── docs/             this file and the diagram generator
+├── SKILL.md          the whole analyst in one file, for any AI agent
 └── AGENTS.md         runbook for an agent setting it up
 ```
 
@@ -158,21 +190,26 @@ The rest of this page is for people changing the code. The diagrams are generate
 
 | Module | Imports |
 |---|---|
-| `__main__` | `adapter`, `audit`, `clock`, `integrity`, `models`, `mutate`, `policy`, `probe`, `runner`, `scorer`, `skeptic`, `staged`, `verify` |
+| `__main__` | `adapter`, `audit`, `box_session`, `clock`, `gates`, `http_server`, `integrity`, `mcp_server`, `models`, `mutate`, `policy`, `probe`, `runner`, `scorer`, `skeptic`, `staged`, `verify`, `watch` |
 | `adapter` | `clock`, `query` |
 | `audit` | `adapter`, `clock`, `frame`, `models`, `runner` |
-| `dossier` | `frame`, `runner` |
+| `box_session` | `adapter`, `audit`, `clock`, `dossier`, `gates`, `policy`, `probe`, `query`, `runner`, `schema`, `staged`, `verify`, `watch` |
+| `dossier` | `frame`, `runner`, `schema` |
+| `gates` | `adapter`, `clock`, `integrity`, `policy`, `query`, `schema` |
+| `http_server` | `box_session` |
+| `mcp_server` | `box_session`, `frame` |
 | `models` | `miniyaml` |
-| `mutate` | `adapter`, `clock`, `dossier`, `probe`, `query`, `runner`, `scorer` |
+| `mutate` | `adapter`, `clock`, `probe`, `query`, `runner`, `schema`, `scorer` |
 | `policy` | `miniyaml` |
-| `probe` | `adapter`, `clock`, `dossier`, `query` |
+| `probe` | `adapter`, `clock`, `query`, `schema` |
 | `runner` | `clock`, `frame`, `models`, `verify` |
 | `scorer` | `clock` |
 | `skeptic` | `frame`, `models` |
 | `staged` | `clock`, `dossier`, `models`, `runner`, `verify` |
-| `verify` | `integrity`, `models`, `policy` |
+| `verify` | `gates`, `integrity`, `models`, `policy` |
+| `watch` | `adapter`, `audit`, `clock`, `models`, `runner`, `scorer` |
 
-`clock`, `frame`, `integrity`, `miniyaml`, `query` import no other harness module.
+`clock`, `frame`, `integrity`, `miniyaml`, `query`, `schema` import no other harness module.
 
 ### Two engines
 
@@ -195,6 +232,7 @@ The judge can be a different, stronger model: `--judge-model`. The diagrams show
 | Your rules | `harness/policy.py` |
 | Second AI reviewer | `harness/skeptic.py` |
 | Order of the safety checks | `harness/verify.py` |
+| The eight close gates (`--verify gated`) | `harness/gates.py` |
 | Second look | `harness/audit.py` |
 | Score card | `harness/scorer.py` |
 
@@ -212,6 +250,10 @@ Run as `python3 -m harness <command>`.
 | `compare` | `cmd_compare` | several runs side by side |
 | `show` | `cmd_show` | one alert's full trace |
 | `check-policy` | `cmd_check_policy` | apply a policy to a recorded run with no model calls |
+| `check-gates` | `cmd_check_gates` | apply the close gates to a recorded run with no model calls |
+| `gate` | `cmd_gate` | rule on one decision given as JSON; exit 0 only for `auto_close`, 1 for an escalation, 2 for bad input |
+| `mcp` | `cmd_mcp`, `run_box` | serve the box to an MCP client over stdio |
+| `serve` | `cmd_serve`, `run_box` | serve the box over HTTP with an OpenAPI description |
 | `validate` | `cmd_validate` | check an export for leaked answers and coverage |
 | `schema` | `cmd_schema` | list what an adapter can discover about its data |
 | `probe` | `cmd_probe` | check an adapter and a contract's example query, draft a contract; exit 1 on a problem |
@@ -222,7 +264,9 @@ Run as `python3 -m harness <command>`.
 | Helper | Purpose |
 |---|---|
 | `build_parser`, `main` | define the CLI, dispatch, map errors to exit code 2 |
-| `build_verifier` | assemble integrity, policy and skeptic from the flags |
+| `build_verifier`, `chosen_gates` | assemble integrity, gates, policy and skeptic from the flags |
+| `recorded_proposal`, `replay_closes`, `report_closes`, `write_replayed`, `breach_code` | shared by `check-policy` and `check-gates` |
+| `box_contract`, `bearer_token` | contract and token for `gate`, `mcp` and `serve` |
 | `staged_parts`, `run_staged` | build the investigator and judge clients, run `replay --engine staged` |
 | `alerts_in`, `read_triage_input`, `cleaned` | read live alerts from a file or stdin, drop disposition fields |
 | `deliver`, `attempt`, `run_hook`, `queue_record`, `open_trace`, `append_line`, `check_appendable` | print a decision, then trace, queue and hook it; a failure there is a warning |
@@ -295,7 +339,8 @@ Run as `python3 -m harness <command>`.
 | `describe_rows` | field, module and event-type inventory of a set of rows |
 | `MockSIEMAdapter` | canned rows for tests |
 | `Exclusion` | hide chosen event types from the auditor after the close |
-| `load_adapter` | turn `mock`, `jsonl:<path>`, `cmd:<command>` or `module:Class` into an adapter |
+| `siem_shorthand` | turn `splunk`, `sentinel:<workspace_id>`, `elastic:https://...` and the like into a built-in adapter |
+| `load_adapter` | turn a shorthand, `mock`, `jsonl:<path>`, `cmd:<command>` or `module:Class` into an adapter |
 | `normalize` | accept a list or dict result and detect aggregates |
 | `AdapterError` | refused or failed query |
 
@@ -352,11 +397,17 @@ Time isolates mutants; renaming is a second layer. Shared accounts (`root`), pla
 
 | File | Function or class | Purpose |
 |---|---|---|
-| `verify.py` | `Verifier.judge` | run integrity, policy, skeptic in order |
+| `verify.py` | `Verifier.judge` | run integrity, gates, policy, skeptic in order |
 | `verify.py` | `Verifier.veto`, `Verifier.describe` | record an escalation, record the setup |
 | `verify.py` | `fresh_state` | empty verification record |
 | `integrity.py` | `check`, `succeeded`, `why_refused` | a close needs a successful query |
 | `integrity.py` | `integrity_config`, `IntegrityConfigError` | validate the minimum |
+| `gates.py` | `evaluate_gates` | run the eight checks on a proposed close; pass, reasons and red lines |
+| `gates.py` | `gates_config`, `GateConfigError` | validate the gate settings |
+| `gates.py` | `Evidence`, `Record` | flatten rows once and resolve each shared key to the fields present |
+| `gates.py` | `check_execution`, `check_clock`, `check_injection`, `check_lookalike`, `check_session`, `check_authorization`, `check_citations`, `check_confidence` | one function per check; returns the reason it failed |
+| `gates.py` | `imitates`, `own_domains`, `approved_domains`, `Authorizations` | look-alike test, domain lists, which ticket is about this alert |
+| `gates.py` | `not_enforced` | checks the contract gives too little information to run |
 | `policy.py` | `evaluate` | confidence floor, severity, rule, module and outside-address guardrails |
 | `policy.py` | `load_policy`, `normalize`, `ignored_keys`, `policy_hash` | read, validate and fingerprint the policy |
 | `policy.py` | `external_addresses`, `under`, `leaf_values`, `confidence_of` | helpers |
@@ -364,6 +415,20 @@ Time isolates mutants; renaming is a second layer. Shared accounts (`root`), pla
 | `skeptic.py` | `Skeptic.judge` | ask a second model; any failure escalates |
 | `skeptic.py` | `build_system`, `message`, `evidence`, `describe`, `as_result` | show the verifier the same rows the investigator got |
 | `skeptic.py` | `parse_decision`, `decision_objects`, `norm_decision` | read one unambiguous decision |
+
+#### The box: `box_session.py`, `mcp_server.py`, `http_server.py`
+
+| File | Function or class | Purpose |
+|---|---|---|
+| `box_session.py` | `AnalystBox` | thread-safe cases: start, search or record, dossier, test, submit; state files and hook |
+| `box_session.py` | `OpenCase`, `RecordedAdapter` | one case; the agent's own rows sent down the same guarded path as a search |
+| `box_session.py` | `gate_payload`, `gate_decision` | the stateless ruling behind `gate` and `POST /v1/gate` |
+| `box_session.py` | `Operation`, `OPERATIONS` | the one list of operations and argument schemas that both servers publish |
+| `box_session.py` | `BoxError`, `NotFound`, `Conflict`, `NotConfigured` | failures, each with its HTTP status |
+| `mcp_server.py` | `McpServer`, `run_stdio` | JSON-RPC methods, tools, resources and prompts |
+| `mcp_server.py` | `read_message`, `write_message` | line and `Content-Length` framing, detected per message and mirrored in the reply |
+| `http_server.py` | `BoxServer`, `Handler` | loopback by default, bearer token, Host check, body limits |
+| `http_server.py` | `ROUTES`, `openapi` | the routes, and the OpenAPI 3.1 document built from them |
 
 #### Delayed audit: `audit.py`
 
@@ -421,6 +486,7 @@ Time isolates mutants; renaming is a second layer. Shared accounts (`root`), pla
 
 | File | Function or class | Purpose |
 |---|---|---|
+| `schema.py` | `SHARED_KEYS`, `TICKET_ROLES`, `OWN_DOMAIN`, `key_of`, `strip_comments` | common field names for each shared key, and how to read the contract; used by `probe`, `mutate`, `dossier` and `gates` |
 | `clock.py` | `parse_time`, `parse_duration`, `window_end`, `resolve`, `iso`, `TimeSpecError` | all time handling, UTC |
 | `frame.py` | `render`, `unframe` | safe, size-limited result text |
 | `miniyaml.py` | `load_file`, `loads`, `parse_block`, `parse_map`, `parse_list`, `scalar`, `split_inline`, `strip_comment`, `YamlError` | small YAML subset so there are no dependencies |

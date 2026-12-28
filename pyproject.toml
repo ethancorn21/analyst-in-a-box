@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "analyst-in-a-box"
 version = "0.1.0"
-description = "Shadow-replay harness for SIEM analyst agents: universal prompt, adapter contract, agent-native close verification, KPIs."
+description = "Analyst in a Box: security alert triage for any AI agent, with software-enforced close gates over MCP, HTTP or the command line, and a shadow-replay harness that measures it."
 requires-python = ">=3.10"
 dependencies = []
 

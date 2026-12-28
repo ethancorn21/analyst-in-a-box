@@ -7,6 +7,7 @@ venv/
 .DS_Store
 
 runs/
+.analyst-box/
 data/
 config/adapter_contract.md
 config/policy.local.yaml

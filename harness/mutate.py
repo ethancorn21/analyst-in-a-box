@@ -13,10 +13,10 @@ from datetime import datetime, timedelta, timezone
 
 from .adapter import TIMESTAMP_FIELDS
 from .clock import iso, parse_time
-from .dossier import strip_comments
-from .probe import EVENT_TYPE_FIELDS, NOT_EVENT_IDS, SHARED_KEYS, clean_name, key_of
+from .probe import EVENT_TYPE_FIELDS, clean_name
 from .query import flatten
 from .runner import DISPOSITION_LANGUAGE, load_alerts, sha256_file, sha256_text
+from .schema import AUTHORIZATION, DOMAIN, NOT_EVENT_IDS, ORIGIN_DETAIL, OWN_DOMAIN, REFERENCE, SHARED_KEYS, TICKET_ROLES, key_of, strip_comments
 from .scorer import load_truth
 
 OUTPUTS = ("alerts.jsonl", "truth.jsonl", "events.jsonl", "mutation_manifest.json")
@@ -65,19 +65,10 @@ SENSITIVE = re.compile(r"(?i)reset|role|policy|setting|install|sudo|grant|permis
 NEW_ACCOUNT = re.compile(r"(?i)create_?user|user_?(add|creat)")
 REGISTRATION = re.compile(r"(?i)device.*(regist|enrol)|(regist|enrol).*device")
 CHANGE_UNFIT = re.compile(RESPONSE.pattern + r"|fail|denied|error")
-AUTHORIZATION = re.compile(r"(?i)^(ticket|change|approval)[._]")
-TICKET_ROLES = {
-    "id": re.compile(r"(?i)[._]id$"), "created": re.compile(r"(?i)creat|opened"), "requester": re.compile(r"(?i)request"),
-    "implementer": re.compile(r"(?i)implement|assign"), "approver": re.compile(r"(?i)approv"), "summary": re.compile(r"(?i)summary|title|descr"),
-    "verification": re.compile(r"(?i)verif"),
-}
-REFERENCE = re.compile(r"(?i)refer")
 COMMAND_FIELD = re.compile(r"(?i)command")
 TEXT_FIELD = re.compile(r"(?i)(user_?agent|command|message|subject|referr?er|summary|description|title|note|comment|path)[^.]*$|user_agent\.original$|(app|task|rule|folder)\.name$")
 TEXT_ORDER = ("user_agent.original", "process.command_line", "message", "email.subject", "http.request.referrer", "url.path", "file.path")
 TIME_FIELD = re.compile(r"(?i)(time|timestamp|created|date|_at|_ts|\bts)$")
-OWN_DOMAIN = re.compile(r"(?i)\bown domains?[^:|\n]*[:|]\s*([^\n]+)")
-DOMAIN = re.compile(r"(?i)\b(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]+\b")
 EMAIL = re.compile(r"^[^@\s]+@([\w-]+(?:\.[\w-]+)+)$")
 IPV4 = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
 ISO_DATE = re.compile(r"(?<![\d-])(\d{4})-(\d\d)-(\d\d)(?![\d-])")
@@ -85,7 +76,6 @@ CLF_DATE = re.compile(r"\b(\d\d)/([A-Z][a-z]{2})/(\d{4})(?=:)")
 SYSLOG_DATE = re.compile(r"\b([A-Z][a-z]{2}) ([ \d]\d)(?= \d\d:\d\d:\d\d)")
 AUDIT_EPOCH = re.compile(r"(?<=audit\()\d{10}(?=[.:])")
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
-ORIGIN_DETAIL = re.compile(r"(?i)(^|\.)(geo|as|asn)(\.|$)")
 ASSET_DETAIL = re.compile(r"(?i)^(device|host|agent|endpoint|computer|workload|instance)[._]")
 ASSET_ADDRESS = re.compile(r"(?i)[._](ip|mac|name|address|serial)$")
 OUTCOME_FIELD = re.compile(r"(?i)(outcome|result|status)$")

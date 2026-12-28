@@ -1,23 +1,71 @@
 # AGENTS.md: work-agent bootstrap runbook
 
+**Which file do you need?**
+
+| Your task | Do this |
+|---|---|
+| Triage an alert now, with the tools you already have | read [`SKILL.md`](SKILL.md) and follow it; you do not need the rest of this file |
+| Let software check your closes, or serve other agents | [Instant gated triage](#instant-gated-triage) below |
+| Set up unattended triage for an organization | both phases below, in order |
+
+# Instant gated triage
+
+You search with your own SIEM tools, and the box checks the evidence before a close stands. No SIEM adapter, no model setup, nothing to install beyond Python 3.10+.
+
+```mermaid
+flowchart LR
+    A["You: any AI agent"] -->|"your own read-only tools"| S[("SIEM")]
+    S -->|rows| A
+    A -->|"rows + proposed decision"| B{"box: 8 fixed checks"}
+    B -->|pass| C["auto_close"]
+    B -->|"red line"| T["escalate_tp"]
+    B -->|"other failure"| H["escalate_human"]
+```
+
+| You have | Run | Then |
+|---|---|---|
+| A shell | `python3 -m harness gate --contract <contract.md> < case.json` | obey `action`; exit 0 only for `auto_close`. `case.json` is shown in `SKILL.md`, Step 0 D |
+| An MCP client | `python3 -m harness mcp` | `start_case`, `record_evidence` for each search, `evaluate_gates`, `submit_verdict` |
+| HTTP only | `python3 -m harness serve` | the same operations under `/v1/cases`, described at `/openapi.json`; or one `POST /v1/gate` |
+
+- **Set the contract first** (`configure_contract`, `PUT /v1/contract` or `--contract`). Without your own domains the look-alike check cannot work, and the box says so in `warnings`. A contract set over MCP or HTTP lasts until the server stops: save it to `config/adapter_contract.md`.
+- **Pass rows unedited, and every search**, including failed ones (`error`). The checks can only see what you hand over.
+- **A submitted decision is final.** Test it with `evaluate_gates` first. If a gate refuses a close, do not reword the reason until it passes: the refusal is the answer unless new evidence changes the case.
+- `--adapter splunk|sentinel|elastic|logscale|cmd:...` adds `query_siem`, so the box runs the searches itself. With `--model` as well it adds `auto_triage`, which does the whole case.
+- `--state-dir runs/box` keeps decisions, traces and the audit queue, and an alert decided once stays decided after a restart. `python3 -m harness audit runs/box --adapter <adapter> --model <auditor>` audits those closes later.
+- `serve` listens on this machine only. Any other `--host` needs `--token-env <NAME>`; put HTTPS in front of it.
+- Anyone who can reach the server can set its contract, and so decide which domains count as yours. A `contract` inside a `gate` or `POST /v1/gate` input also replaces the configured one. Give access only to agents you trust.
+
+Instant use is supervised use: until phase 1 has measured the error rate here, a person reads every `auto_close`.
+
+# Unattended triage in two phases
+
 You are an agent inside a SOC environment with a live SIEM. Your job has two phases:
 
 | Phase | What you do | Commands | Done when |
 |---|---|---|---|
-| **1. Connect and prove** (steps 1-5) | bridge the SIEM, describe its data, then shadow-test the analyst on **already-resolved** alerts and report the KPIs | `probe`, `validate`, `replay`, `audit`, `score`, `mutate` | a person at the organization has read the holdout KPIs and approved going live |
-| **2. Go live, 24/7** (step 6) | triage new alerts as they fire, and re-audit a sample of the closes hours later | `triage` or `watch` | the loop runs under a supervisor and someone owns the escalations and the audit reopens |
+| **1. Connect and prove** (steps 1-5) | bridge the SIEM, describe its data, then shadow-test the analyst on **already-resolved** alerts and report the KPIs | `probe`, `validate`, `replay`, `audit`, `score`, `check-gates`, `mutate` | a person at the organization has read the holdout KPIs and approved going live |
+| **2. Go live, 24/7** (step 6) | triage new alerts as they fire, and re-audit a sample of the closes hours later | `triage` or `watch`, with `--verify gated` | the loop runs under a supervisor and someone owns the escalations and the audit reopens |
 
 Do not start phase 2 on your own judgement: an `auto_close` means no person looks at that alert.
 
-```text
-PHASE 1                                                  PHASE 2
-SIEM <- cmd: script or adapters/my_siem.py               new alerts --poll-cmd--> watch
-  |                                                                                |
-probe --> config/adapter_contract.md                     investigator --> judge --> Decision JSON --> --on-decision
-  |                                                                                |
-resolved alerts --> validate --> replay --engine staged  auto_close --20% sample, +6h--> auditor --> uphold | reopen
-  |                                                                                          |
-score (KPIs) --> a person approves ------------------>                             audit_summary.json (close error rate)
+```mermaid
+flowchart TD
+    subgraph P1["Phase 1: connect and prove"]
+        A1["SIEM, through a cmd: script, a built-in adapter or adapters/my_siem.py"] --> A2["probe, then config/adapter_contract.md"]
+        A2 --> A3["resolved alerts: validate"]
+        A3 --> A4["replay --engine staged --verify gated"]
+        A4 --> A5["score: the KPIs"]
+        A5 -->|"misses, needless escalations"| A2
+    end
+    A5 ==>|"a person approves the holdout KPIs"| B1
+    subgraph P2["Phase 2: live, 24/7"]
+        B1["watch --verify gated polls for new alerts"] --> B2["investigator, then judge"]
+        B2 --> B3{"8 close gates"}
+        B3 --> B4["Decision JSON to --on-decision"]
+        B4 -.->|"20% of auto_close, +6h"| B5["auditor: uphold or reopen"]
+        B5 -.-> B6["audit_summary.json: close error rate"]
+    end
 ```
 
 An evidence investigator (`prompts/evidence-investigator.md`) searches the SIEM, then a judge with a clean context (`prompts/dossier-judge.md`) decides from the rows it retrieved. That is the **staged** engine. `triage` and `watch` always use it, so shadow-test with `replay --engine staged` or you measure a different analyst from the one you deploy. (`replay` still defaults to `--engine react`, the older single agent on `prompts/universal-analyst.md`.) A delayed audit then has a second, ideally stronger model re-investigate a sample of the closes hours later.
@@ -43,15 +91,26 @@ python3 -m harness replay --alerts examples/sample_historical/alerts.jsonl --tru
   --engine staged --model mock --out runs/selfcheck --force --audit-rate 1.0
 ```
 
-Expect 374 tests passing. Then the replay closes 6/6 alerts and misses the 3 attacks. The audit then reopens those 3 (`reopen_saves 3`, `reopen_false_alarms 0`, `triage + audit: missed 0/3`). That is the plumbing, not judgement. The mock investigator closes everything, and the mock auditor reopens any close with a follow-on action on the alert's entities. There is no deterministic gate; only a real model can judge.
+Expect every test to pass. Then the replay closes 6/6 alerts and misses the 3 attacks. The audit then reopens those 3 (`reopen_saves 3`, `reopen_false_alarms 0`, `triage + audit: missed 0/3`). That is the plumbing, not judgement. The mock investigator closes everything, and the mock auditor reopens any close with a follow-on action on the alert's entities. Run the replay again with `--verify gated --out runs/selfcheck-gated`: the gates refuse the 3 attacks and close the 3 benign alerts (missed 0/3). The sample was written to show those checks working, so that is plumbing too. The gates catch a few fixed patterns; only a real model can judge.
 
 # Phase 1: Connect and prove (read-only shadow test)
 
 ## Step 1: Bridge the SIEM (read-only adapter)
 
-Pick one of two bridges to the live SIEM. (Offline replay needs neither: `--adapter jsonl:data/events.jsonl`.)
+Pick one of three bridges to the live SIEM. (Offline replay needs neither: `--adapter jsonl:data/events.jsonl`.)
 
 **A command, no Python.** `--adapter 'cmd:./query_siem.sh'` runs your script for each search, with `{"expr", "start", "end", "limit"}` on stdin (also `SIEM_QUERY`, `SIEM_START`, `SIEM_END`, `SIEM_LIMIT`) and JSON rows on stdout. Treat the query as data: quote `"$SIEM_QUERY"`, never `eval` it. Exit non-zero on failure and print `[]` for no rows.
+
+**A built-in adapter.** `--adapter splunk`, `sentinel`, `elastic` or `logscale` reads the address and token from the environment. They are starting points, never run against a live SIEM by this project: `probe` yours before you trust it.
+
+| Adapter | Variables | Address in the command instead |
+|---|---|---|
+| `splunk` | `SPLUNK_URL` (management port, often 8089), `SPLUNK_TOKEN` | `splunk:https://...` |
+| `sentinel` | `SENTINEL_WORKSPACE_ID`, `SENTINEL_TOKEN` | `sentinel:<workspace_id>` |
+| `elastic` | `ELASTIC_URL`, `ELASTIC_API_KEY` (`--adapter-opt auth_scheme=Bearer` for a bearer token) | `elastic:https://...` |
+| `logscale` | `LOGSCALE_URL`, `LOGSCALE_TOKEN` (`--adapter-opt repository=<name>`, default `search-all`) | `logscale:https://...` |
+
+`SIEM_URL` and `SIEM_TOKEN` are the fallback for all four.
 
 **A Python class.** Write `adapters/my_siem.py` (about 50 lines). Start from `adapters/template_siem.py`, which has untested starting points for LogScale / Falcon NG-SIEM, Splunk, Sentinel and Elastic.
 
@@ -142,7 +201,7 @@ Fix every `PROBLEM` line. The `note` lines show class balance per module and how
 ```bash
 python3 -m harness replay --alerts data/alerts.jsonl --truth data/truth.jsonl \
   --adapter 'cmd:./query_siem.sh' --contract config/adapter_contract.md \
-  --engine staged --model <investigator> --judge-model <judge> \
+  --engine staged --verify gated --model <investigator> --judge-model <judge> \
   --split dev --limit 5 --out runs/dev-smoke
 ```
 
@@ -151,7 +210,7 @@ Then the full dev split with the delayed audit in the same command:
 ```bash
 python3 -m harness replay --alerts data/alerts.jsonl --truth data/truth.jsonl \
   --adapter 'cmd:./query_siem.sh' --contract config/adapter_contract.md \
-  --engine staged --model <investigator> --judge-model <judge> \
+  --engine staged --verify gated --model <investigator> --judge-model <judge> \
   --split dev --audit-rate 0.20 --audit-model <auditor> --out runs/dev
 ```
 
@@ -164,7 +223,8 @@ python3 -m harness replay --alerts data/alerts.jsonl --truth data/truth.jsonl \
   - Anthropic API: `--model claude` (uses the `anthropic` SDK if installed and its normal credentials, else HTTP with `$ANTHROPIC_API_KEY`).
   - Bedrock: copy the `bedrock-claude` profile into `config/models.local.json`, set `model` to an ID or inference profile your account lists, and set `region` (and `profile` for a named AWS profile).
   - `mock`: offline, deterministic, not a model.
-- `--verify autonomous` (default) trusts the investigator's close. The only checks are schema-free execution safety: read-only adapter, `end <= as_of`, turn and token caps, and integrity (a close needs at least one successful query, `--min-successful-queries`, default 1). Pair it with the delayed audit (step 4b).
+- `--verify gated` is recommended, because it is what you should run live. It adds eight fixed checks on the retrieved rows and no model calls: too little evidence, rows after the clock, text that instructs the analyst, look-alike domains, a session that lost its device ID, weak or late tickets, citations that are not in the rows, and low confidence (off until you set `--min-confidence`). `--require-subject-event` also demands the alert's own event. `--policy <file>` adds org guardrails after the gates.
+- `--verify autonomous` (the command's default) trusts the investigator's close. The only checks are schema-free execution safety: read-only adapter, `end <= as_of`, turn and token caps, and integrity (a close needs at least one successful query, `--min-successful-queries`, default 1). Pair it with the delayed audit (step 4b).
 - Opt-in alternatives: `--verify policy` (or just `--policy <file>`) adds org guardrails from `config/policy.local.yaml`. `--verify skeptic` sends every proposed close to an inline verifier agent with the alert, the contract, every query and the exact rows returned. It confirms, escalates, or asks one question (`--max-followups 1`) that goes back to the investigator, and `--skeptic-model <profile>` picks it. A verifier error or unparseable reply escalates and is counted as `verifier_error`. An inline verifier sees the same rows at the same moment as the investigator, so it shares its blind spots. Prefer the delayed audit unless the organization requires a second opinion before every close.
 - `--max-turns 24` (default, `--engine react` only) is an anti-loop ceiling, not a query ration. `--workers` sets concurrency; respect SIEM API rate limits.
 - Look at the five traces (`python3 -m harness show runs/dev-smoke <alert_id>`). If queries fail on syntax, fix the contract's dialect section, not the prompt. Then run the full dev split.
@@ -200,15 +260,16 @@ python3 -m harness score runs/<run> --audit runs/<run>/audit
 python3 -m harness score runs/<run>
 python3 -m harness show runs/<run> <alert_id>
 python3 -m harness check-policy runs/<run> --policy config/policy.local.yaml
+python3 -m harness check-gates runs/<run>
 python3 -m harness compare runs/<a> runs/<b>
 ```
 
-`score`, `compare` and `check-policy` take `--format text|json|markdown|csv` (CSV is long format: scope, group, metric, value). Rates carry 95% Wilson intervals; `check-policy` prints an investigator-alone row so verifier lift is visible; `--max-leakage 0` fails the command if any retrieved row is stamped after its `as_of`. Synthetic and soclab-derived benchmark corpora: `python3 benchmarks/generate_multimodule.py` and `python3 benchmarks/import_soclab.py` (results in `benchmarks/BENCHMARK_REPORT.md`).
+`score`, `compare`, `check-policy` and `check-gates` take `--format text|json|markdown|csv` (CSV is long format: scope, group, metric, value). Rates carry 95% Wilson intervals; `check-policy` and `check-gates` print an investigator-alone row so verifier lift is visible; `--max-leakage 0` fails the command if any retrieved row is stamped after its `as_of`. Synthetic and soclab-derived benchmark corpora: `python3 benchmarks/generate_multimodule.py` and `python3 benchmarks/import_soclab.py` (results in `benchmarks/BENCHMARK_REPORT.md`).
 
 Read in this order:
 
 1. **Missed** (`missed_ids`): malicious alerts that were auto-closed. Open each with `show`. Was the evidence retrievable before `as_of`? Did a query fail or truncate? Did the agent misread a field the contract named poorly?
-2. **Audit saves and false alarms** (`reopen_saves`, `reopen_false_alarms`, `by_cause`, `post_audit_missed`): which closes the delayed audit reopened and why. Read `audit_cases.jsonl` for the auditor's `post_close_findings` and `reason`. `post_close_activity` saves are attacks that were invisible at triage time. `initial_error` saves are investigator mistakes to fix through the contract. Upheld attacks are where a stronger auditor model pays off. With `--verify skeptic` or `policy`, read `verifier_by_layer` the same way.
+2. **Audit saves and false alarms** (`reopen_saves`, `reopen_false_alarms`, `by_cause`, `post_audit_missed`): which closes the delayed audit reopened and why. Read `audit_cases.jsonl` for the auditor's `post_close_findings` and `reason`. `post_close_activity` saves are attacks that were invisible at triage time. `initial_error` saves are investigator mistakes to fix through the contract. Upheld attacks are where a stronger auditor model pays off. With `--verify gated`, `skeptic` or `policy`, read `verifier_by_layer` the same way.
 3. **Needless escalations**: benign alerts sent to a person. Usually a missing logging convention or source in the contract ("help-desk resets are logged under the technician").
 4. **Hygiene**: runaways (replies cut off by `max_tokens`), backend errors, protocol errors, tool error rate. A tool error rate above about 5% means the dialect section of the contract is wrong.
 
@@ -221,6 +282,7 @@ Where to change things:
 | The auditor misjudges a kind of evidence | first the contract (what the field means), then a stronger audit `--model`; only then a new audit prompt via `audit --prompt` |
 | The inline verifier (opt-in) misjudges evidence | first the contract, then a stronger `--skeptic-model`; only then `--skeptic-prompt` |
 | The organization needs a fixed rule (never auto-close critical) | `config/policy.local.yaml`, then `check-policy` on recorded runs (free: no model calls) |
+| A gate refuses good closes | read the `GATES:` lines in `show`. Wrong domain or field: fix the contract (own domains, `Approved partners:`, the Shared keys table). Rows from an unrelated incident: a narrower search. Never add a domain just to silence a refusal |
 | A model-level failure neither can fix | only then the prompt, in a new file, with `--investigator-prompt` or `--judge-prompt` (`--prompt` with `--engine react`) |
 
 Every change: re-run dev, `compare` against the previous run, keep it only if `fitness` (20 x missed + needless) improves without new misses. Re-run holdout only when you stop iterating. Use thresholds to make regressions fail loudly:
@@ -240,7 +302,7 @@ Before you start: the holdout KPIs are reported and a person approved them, the 
 ```bash
 cat alert.json | python3 -m harness triage --alert - \
   --adapter 'cmd:./query_siem.sh' --contract config/adapter_contract.md \
-  --model <investigator> --judge-model <judge> \
+  --model <investigator> --judge-model <judge> --verify gated \
   --on-decision './route_decision.sh' --trace-dir runs/live-triage
 ```
 
@@ -251,7 +313,7 @@ cat alert.json | python3 -m harness triage --alert - \
 ```bash
 python3 -m harness watch --poll-cmd './poll_alerts.sh' \
   --adapter 'cmd:./query_siem.sh' --contract config/adapter_contract.md \
-  --model <investigator> --judge-model <judge> \
+  --model <investigator> --judge-model <judge> --verify gated \
   --on-decision './route_decision.sh' --state-dir runs/live --interval 30s \
   --audit-rate 0.20 --audit-delay 6h --audit-model <auditor>
 ```
@@ -282,7 +344,7 @@ curl --fail --silent --show-error -H "Authorization: Bearer $SIEM_TOKEN" --get "
 | `action` | Meaning | Send it to |
 |---|---|---|
 | `auto_close` | judged harmless, every check passed | close the ticket, or only log it until you trust it |
-| `escalate_tp` | judged an attack | the incident queue |
+| `escalate_tp` | judged an attack, or a close that a gate refused on a red line | the incident queue |
 | `escalate_human` | undecided, a refused close, a malformed alert or any error | the analyst queue |
 
 A hook that fails or runs past 60 seconds is reported on stderr and **not retried**, so alert on `--on-decision failed` in the log; the decision is still in `decisions.jsonl`. If the process dies partway through an alert, that alert is triaged again after the restart, so make the hook safe to run twice for the same `alert_id`.

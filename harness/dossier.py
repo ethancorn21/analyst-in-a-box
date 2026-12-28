@@ -3,6 +3,7 @@ import re
 
 from .frame import render, unframe
 from .runner import run_query as runner_run_query
+from .schema import strip_comments
 
 STAGE_TAG = re.compile(r"<(?=/?(?:dossier|hypotheses|missing_evidence|adapter_contract)\b)", re.I)
 STAGE_TITLES = {"investigate": "Investigation Evidence", "followup": "Follow-up Evidence"}
@@ -22,10 +23,6 @@ FOUR_WAY_ALIASES = {
     "unknown": "idk", "uncertain": "idk", "inconclusive": "idk", "i_dont_know": "idk", "escalate": "idk",
 }
 HARNESS_VERDICT = {"non_malicious": "false_positive", "malicious": "suspicious", "not_enough_evidence": "unknown", "idk": "unknown"}
-
-
-def strip_comments(text):
-    return re.sub(r"<!--.*?-->", "", text or "", flags=re.S).strip()
 
 
 def frame_text(text):
@@ -186,6 +183,8 @@ class ActionDispatcher:
         if verdict == "non_malicious" and state.get("decision") == "close" and not state.get("vetoed") and not case.get("error"):
             return "auto_close"
         if verdict == "malicious" and not case.get("error"):
+            return "escalate_tp"
+        if state.get("veto_by") == "gates" and state["gates"]["red_line"] and not case.get("error"):
             return "escalate_tp"
         return "escalate_analyst"
 

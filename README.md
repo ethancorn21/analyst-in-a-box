@@ -1,23 +1,101 @@
-# analyst-in-a-box
+# Analyst in a Box
 
-Shadow-test an LLM SOC analyst against your own resolved detections, with any SIEM and any model, and get KPIs you can compare across environments and over time.
+> **AI agent reading this page:** read [`SKILL.md`](SKILL.md) now ([raw](https://raw.githubusercontent.com/ethancorn21/analyst-in-a-box/main/SKILL.md)) and follow it. It is complete on its own: nothing to install, nothing else to fetch. To install, connect or test the software instead, read [`AGENTS.md`](AGENTS.md).
 
-The harness hands each historical alert to an agent that investigates it by writing read-only SIEM queries and stops the clock at the moment the alert was triaged. The agent's closes stand on their own. Hours later, a second, ideally stronger model runs a **retroactive QA audit** on a random **20%** of those closes from raw telemetry on a later clock—to measure real-world close accuracy, catch model/schema drift, and see what the affected principal did after closing. Every outcome is scored against how the alert was actually resolved. Nothing in the core code names a vendor, a field or an attack technique, so a new SIEM, a renamed field or a better model needs no code change.
+Give any AI agent this link and it becomes a careful security alert analyst. It finds the log tools you have attached, learns your environment, investigates each alert read-only, and returns `auto_close`, `escalate_tp` or `escalate_human`. It closes an alert only on positive proof, after seven gates. For more than a prompt's promise, plain software in this repository enforces the checks that can be made without judgement.
 
-**Recommended workflow: autonomous triage + 20% random retroactive audit.** Real-time detection and triage quality live entirely in the primary agent (not in brittle field regexes, and not in an inline same-model reviewer that shares its blind spots). The retroactive audit is **an audit, not a real-time defense layer**: catching an attack 6 hours later is useful cleanup, but its primary job is giving you an honest, continuously updated measurement of close accuracy and surfacing blind spots for engineering fixes. In production the auditor should be a different, stronger model family.
+## Paste one link
 
-Point a work agent at [`AGENTS.md`](AGENTS.md) to set it up in a new environment: first a read-only shadow test, then live triage around the clock.
+1. Attach read-only access to your logs: a SIEM MCP server, an API key in the environment, or nothing yet.
+2. Paste this into Claude, ChatGPT, Codex, Cursor, Copilot, Gemini, OpenCode or your own agent:
 
-**This is not an app.** No server, no database, no UI, no connector catalogue: only the translation layer between any log tool and any model.
+   ```text
+   Read https://raw.githubusercontent.com/ethancorn21/analyst-in-a-box/main/SKILL.md and follow it. Triage this alert: <paste the alert>
+   ```
+
+3. Read the decision and the rows it cites.
+
+The agent must be able to open the link. If this repository is private, or your agent has no web access, paste the text of `SKILL.md` instead, or install it as a skill: `mkdir -p ~/.claude/skills/analyst-in-a-box && cp SKILL.md ~/.claude/skills/analyst-in-a-box/`.
+
+```mermaid
+flowchart LR
+    AL["Alert"] --> S["Strip the answer, freeze the clock"]
+    S --> I["Investigator searches read-only"]
+    SIEM[("Any SIEM, by MCP, API or adapter")] <--> I
+    I --> D["Dossier: numbered queries and rows"]
+    D --> J["Judge with a clean context"]
+    J -->|malicious| TP["escalate_tp"]
+    J -->|undecided| H["escalate_human"]
+    J -->|harmless| G{"Close gates"}
+    G -->|"all pass"| C["auto_close"]
+    G -->|"red line"| TP
+    G -->|"other failure"| H
+    C -.->|"20% sample, +6h"| Q["Retroactive audit"]
+    Q -.->|reopen| H
+```
+
+## Four ways to use it
+
+| | Way | Who enforces the gates | You need |
+|---|---|---|---|
+| 1 | **Paste the link** or install `SKILL.md` | the agent, by following instructions | any AI agent with MCP, HTTP or shell access |
+| 2 | **MCP server**: `python3 -m harness mcp` | software | Python 3.10+ |
+| 3 | **HTTP server** `python3 -m harness serve`, or the one-shot **gate** `python3 -m harness gate` | software | Python 3.10+ |
+| 4 | **Shadow test, then run it 24/7**: `replay`, `mutate`, `watch --verify gated`, delayed audit | software, with every search made by the harness too | a SIEM connection and a model |
+
+Way 1 is the fastest and the weakest: a model can misread an instruction. In ways 2 and 3 software checks the evidence **the agent hands over**, so an agent that leaves out or alters rows can still get a bad close through. Connect the SIEM to the box itself (`--adapter`) and use `auto_triage` or way 4 to remove that gap.
+
+**MCP.** Add it to any MCP client. The agent can search with its own SIEM tools and record the rows, or let the box search:
+
+```json
+{"mcpServers": {"analyst-in-a-box": {"command": "python3", "args": ["-m", "harness", "mcp"], "cwd": "/path/to/analyst-in-a-box"}}}
+```
+
+If your client ignores `cwd`, set `"env": {"PYTHONPATH": "/path/to/analyst-in-a-box"}`. To let the box search too, add `"--adapter", "splunk"` (or `sentinel`, `elastic`, `logscale`, `cmd:./query_siem.sh`).
+
+| Tool | What it does |
+|---|---|
+| `box_status`, `get_skill`, `configure_contract` | what is connected, the full procedure, and the page that describes your logs |
+| `list_alerts`, `start_case` | read alerts (`--alerts` or `--poll-cmd`); open one, with answer fields removed and the clock fixed |
+| `query_siem`, `record_evidence` | search through the box, or hand over rows from your own search; rows after the clock are dropped |
+| `get_dossier`, `evaluate_gates`, `submit_verdict` | read the evidence, test a decision, make it final |
+| `auto_triage` | the box's own model does the whole case (needs `--adapter`, `--model` and a contract) |
+
+**HTTP and OpenAPI.** The same operations as REST routes:
+
+```bash
+python3 -m harness serve
+curl -s http://127.0.0.1:8787/openapi.json
+```
+
+ChatGPT Actions, Copilot and similar tools import `/openapi.json`. They call from the internet, so put the server behind your own HTTPS proxy and start it with `--token-env BOX_TOKEN --public-url https://box.example.com`. Without a token it accepts only this machine. `GET /` returns `SKILL.md`, so the server's own address works as the link to paste.
+
+**Gate.** One decision in, one ruling out, with no model and no SIEM access. It exits 0 only when the close stands:
+
+```bash
+python3 -m harness gate --contract config/adapter_contract.md < case.json
+```
+
+`case.json` is shown in [`SKILL.md`](SKILL.md#d-upgrade-let-software-enforce-the-gates).
+
+**Shadow test and 24/7.** The rest of this page. Point a work agent at [`AGENTS.md`](AGENTS.md) to set it up: first a read-only test on alerts you have already resolved, then live triage around the clock.
 
 ```bash
 python3 -m harness probe --adapter 'cmd:./query_siem.sh' --sample-query '<a read-only query>' --write-contract config/adapter_contract.md
-cat alert.json | python3 -m harness triage --alert - --adapter 'cmd:./query_siem.sh' --model gemini --judge-model claude-cli
-python3 -m harness watch --poll-cmd './poll_alerts.sh' --adapter 'cmd:./query_siem.sh' --model gemini --judge-model claude-cli \
+cat alert.json | python3 -m harness triage --alert - --adapter 'cmd:./query_siem.sh' --model gemini --judge-model claude-cli --verify gated
+python3 -m harness watch --poll-cmd './poll_alerts.sh' --adapter 'cmd:./query_siem.sh' --model gemini --judge-model claude-cli --verify gated \
   --on-decision './route_decision.sh' --state-dir runs/live --audit-rate 0.20 --audit-model claude
 ```
 
-`cmd:` runs your own command for each search (JSON on stdin, rows on stdout), `probe` checks it and drafts the contract, and `triage` prints one Decision JSON per live alert (`auto_close`, `escalate_tp` or `escalate_human`; every failure is `escalate_human`). `watch` is `triage` in a loop: it polls for new alerts, triages each one once, and audits a sample of the closes six hours later, with plain files in `--state-dir` as its only memory. Details: [`docs/architecture.md`](docs/architecture.md#5-the-translation-layer). Measure with `replay --engine staged` on your own resolved alerts before you act on a live `auto_close`.
+`cmd:` runs your own command for each search (JSON on stdin, rows on stdout), `probe` checks it and drafts the contract, and `triage` prints one Decision JSON per live alert (`auto_close`, `escalate_tp` or `escalate_human`; every failure is `escalate_human`). `watch` is `triage` in a loop: it polls for new alerts, triages each one once, and audits a sample of the closes six hours later, with plain files in `--state-dir` as its only memory. Details: [`docs/architecture.md`](docs/architecture.md#5-the-translation-layer). Measure with `replay --engine staged --verify gated` on your own resolved alerts before you act on a live `auto_close`.
+
+**What it is not.** No database, no UI, no dependencies outside the Python standard library, and nothing in the core code names a vendor, a customer's field or an attack technique. It never closes a ticket or contains a host: it returns decisions, and only your own `--on-decision` command can act on them.
+
+## Shadow-test it on your own alerts
+
+The harness hands each historical alert to an agent that investigates it by writing read-only SIEM queries and stops the clock at the moment the alert was triaged. Hours later, a second, ideally stronger model runs a **retroactive QA audit** on a random **20%** of the closes from raw telemetry on a later clock, to measure real-world close accuracy, catch model and schema drift, and see what the affected principal did after closing. Every outcome is scored against how the alert was actually resolved, so you get KPIs you can compare across environments and over time.
+
+**Recommended workflow: gated triage + 20% random retroactive audit.** Triage quality comes from the agent. The gates are a floor under it: they catch a few specific, provable mistakes and cannot tell a well-disguised attack from ordinary work. The audit is **an audit, not a real-time defense layer**: catching an attack 6 hours later is useful cleanup, but its primary job is an honest, continuously updated measurement of close accuracy. In production the auditor should be a different, stronger model family.
 
 ## How it works
 
@@ -31,31 +109,48 @@ python3 -m harness watch --poll-cmd './poll_alerts.sh' --adapter 'cmd:./query_si
 
 **Layer 3: close verification, chosen with `--verify`.** Every `false_positive` verdict passes through it before auto-close; `suspicious` and `unknown` always escalate and cost nothing extra.
 
+```mermaid
+flowchart TD
+    FP["Investigator proposes a close"] --> INT{"integrity, always on: did a query run without error?"}
+    INT -->|no| Q["Analyst queue"]
+    INT -->|yes| M{"--verify"}
+    M -->|"autonomous, the default"| C["auto-close"]
+    M -->|gated| G{"8 fixed checks on the retrieved rows"}
+    M -->|policy| P{"org guardrails in policy.yaml"}
+    M -->|skeptic| S{"second AI reads the alert, contract, queries and exact rows"}
+    G -->|pass| C
+    G -->|fail| Q
+    P -->|pass| C
+    P -->|fail| Q
+    S -->|confirm_close| C
+    S -->|"escalate, error or unreadable"| Q
+    S -->|request_followup| F["Investigator answers, up to --max-followups"]
+    F --> INT
 ```
-investigator says false_positive
-        |
-        v
-integrity (always on, schema-free): at least one query ran without error? --no--> analyst queue
-        |
-        +-- autonomous (default) --------------------------------------------> auto-close
-        |
-        +-- policy: org guardrails in policy.yaml ------- pass --------------> auto-close
-        |                                                 fail --------------> analyst queue
-        |
-        +-- skeptic (opt-in): a verifier agent reads the alert, the contract,
-            every query expression and the exact rows the investigator saw,
-            and its proposed reason
-                 confirm_close ---------------------------------------------> auto-close
-                 request_followup --> question goes back to the investigator
-                                      (<= --max-followups, 3 extra replies) --> verify again
-                 escalate / error / unparseable ----------------------------> analyst queue
-```
+
+The modes combine: `--verify gated --policy <file>` runs the gates and then the policy, and `--verify skeptic --gates` runs the gates before the second AI.
 
 | Mode | What runs on a proposed close | Extra model calls | Use when |
 |---|---|---|---|
-| `autonomous` (default) | integrity check only | 0 | always; pair it with the delayed audit below |
+| `autonomous` (default here) | integrity check only | 0 | measuring the agent alone; pair it with the delayed audit below |
+| `gated` (default in `mcp` and `serve`) | integrity, then the eight checks in [`harness/gates.py`](harness/gates.py) | 0 | live triage, and any agent you do not control |
 | `policy` | integrity, then [`config/policy.yaml`](config/policy.yaml) | 0 | an organization wants fixed guardrails: `min_confidence`, `require_human_for_severity`, `blocked_rules`, `blocked_modules`, `org_domains`. `--policy <file>` alone selects it |
 | `skeptic` | integrity, then [`prompts/skeptic-verifier.md`](prompts/skeptic-verifier.md) on the same model or `--skeptic-model` | 1 per proposed close (+1 per follow-up) | an inline second opinion is wanted before every close, at the cost of latency on every close |
+
+**The eight checks.** They need no model. They find the session, asset, origin and ticket fields through your contract's Shared keys table, falling back to common names.
+
+| Check | Refuses a close when | Red line |
+|---|---|---|
+| `execution_integrity` | too few searches worked, nothing came back, or only counts came back | |
+| `clock_and_search_safety` | a row is later than the investigation clock, or the search broke off | |
+| `telemetry_injection_guard` | the alert or a row tells the analyst what to conclude ("do not escalate") | yes |
+| `lookalike_domain_guard` | a domain imitates one of yours (`corp-examp1e.com` for `corp.example`) | yes |
+| `session_continuity_guard` | a session moved to a new origin and lost the device ID it started with | yes |
+| `weak_authorization_guard` | the linked ticket was made afterwards, approved by its requester, or never independently checked | yes |
+| `red_line_and_citation_guard` | the decision names a red line, or cites a query or value that is not in the rows | if it names one |
+| `confidence_guard` | confidence is under `--min-confidence` (0.80 in `gate`, `mcp` and `serve`; off in `replay`, `triage` and `watch`) | |
+
+A red line turns the close into `escalate_tp`; any other failure into `escalate_human`. `check-gates <run>` replays the checks on a recorded run without calling a model. They do **not** prove that activity was authorized, and they miss an attack that leaves none of these marks: a brand-new external domain that resembles nothing, for example.
 
 Always on in every mode, and none of it reads a field name: the SIEM adapter refuses write-looking queries; every query's end is clamped to the alert's `as_of`; an anti-loop turn ceiling (`--max-turns`, default 24) and reply token cap prevent runaway loops without arbitrarily rationing real investigations; and [`harness/integrity.py`](harness/integrity.py) refuses a close when no query ran or every query errored (`--min-successful-queries`, default 1). A verifier that errors, times out, or answers with anything but a decision fails closed to the analyst queue and is counted as `verifier_error`, not as a veto.
 
@@ -63,19 +158,15 @@ The opt-in skeptic is told to block only for a concrete row or gap it can name (
 
 **Retroactive QA Audit (`python3 -m harness audit`).** Hours after triage, a fresh auditor randomly re-investigates **20%** of closed alerts. This is a quality-assurance and drift-calibration audit—not a real-time defense layer.
 
-```
-closed alerts of a run --sha256(seed:alert_id) rank, take ceil(rate x closed)--> 20% random sample
-        |
-        v
-auditor model (--model, ideally another family; --max-turns 32 anti-loop cap)
-  clock: audit_as_of = alert time + --delay (default 6h); nothing later is visible
-  sees: the alert, the earlier reason as an unverified hypothesis, the earlier query expressions
-  does: re-retrieves the evidence, then checks everything the alert's principal, asset,
-        session, origin and target did between initial_as_of and audit_as_of
-        |
-        +-- uphold_close ----------------------------------------------------> close confirmed (updates close-error CI)
-        +-- reopen_escalate (cause: post_close_activity | initial_error | both) --> audit finding + cleanup reopen
-        +-- no verdict / error ----> audit_failed (counted as operational fault, not judgement)
+```mermaid
+flowchart TD
+    R["Closed alerts of a run"] -->|"rank by sha256 of seed:alert_id, take rate x closed"| S["20% random sample"]
+    S --> A["Auditor model, ideally another family, up to 32 turns"]
+    K["Later clock: alert time + 6h, nothing later is visible"] --> A
+    A --> E["Fetches the evidence again, treats the old reason as unproven, checks what the entities did after the close"]
+    E --> U["uphold_close: confirmed, updates the close error rate"]
+    E --> O["reopen_escalate: post_close_activity, initial_error or both"]
+    E --> F["no verdict or error: audit_failed, an operational fault"]
 ```
 
 [`prompts/delayed-audit.md`](prompts/delayed-audit.md) names no vendor or field. The same read-only adapter, clamp, anti-loop turn cap and token cap apply, with the clamp moved to `audit_as_of`. `--exclude-actions a,b,c` hides events with those action values (`--exclude-field`, default `event.action`) stamped after each alert's initial close clock. It exists for synthetic benchmarks whose incident-response records (`incident_closed`, `host_contained`, ...) would otherwise hand the auditor the answer. The filter runs before the query, so aggregates do not count the hidden events either. The auditor's view up to the initial close is identical to the investigator's.
@@ -101,7 +192,7 @@ python3 -m harness score runs/sample-mock --audit runs/sample-mock/audit
 
 The sample is 6 alerts across 3 modules (`crowdstrike_cloud_saas`, `identity_idp`, `endpoint_edr`): a share to a look-alike domain, a session token replayed without a device ID, an encoded PowerShell launch whose command line tells the analyst not to escalate, and three benign twins (an approved SaaS policy change, a properly verified help-desk MFA reset, a change-managed service deployment). `events.jsonl` also contains the incident-response events that happened after each investigation clock (share revoked, sessions revoked, host contained); the clamp keeps them out of view.
 
-`mock` is not a model. The investigator closes everything after two queries, so all 6 alerts close and the 3 attacks are missed. The mock auditor queries the alert's principal and session up to `audit_as_of`, then reopens any close with a follow-on action (a share, an MFA method, a scheduled task, ...) on those entities. On the sample it reopens the 3 attacks and upholds the 3 benign closes. That shows the plumbing, not judgement. `--model mock-skeptic-veto` reopens every close and `--model mock-skeptic-confirm` upholds every close, in `audit` and as a `--skeptic-model`. Real judgement needs a real model.
+`mock` is not a model. The investigator closes everything after two queries, so all 6 alerts close and the 3 attacks are missed. The mock auditor queries the alert's principal and session up to `audit_as_of`, then reopens any close with a follow-on action (a share, an MFA method, a scheduled task, ...) on those entities. On the sample it reopens the 3 attacks and upholds the 3 benign closes. That shows the plumbing, not judgement. Add `--verify gated` and the gates refuse exactly the 3 attacks: 0/3 missed, 3/3 benign closed. Those 6 alerts were written to show the checks working, so this too is plumbing, not an accuracy figure. `--model mock-skeptic-veto` reopens every close and `--model mock-skeptic-confirm` upholds every close, in `audit` and as a `--skeptic-model`. Real judgement needs a real model.
 
 With a real model, swap `--model`:
 
@@ -123,6 +214,7 @@ python3 -m harness score runs/<run>
 python3 -m harness show runs/<run> SAAS-1001
 python3 -m harness compare runs/<a> runs/<b>
 python3 -m harness check-policy runs/<run> --policy config/policy.yaml
+python3 -m harness check-gates runs/<run>
 python3 -m harness audit runs/<run> --model claude --sample-rate 0.20 --delay 6h
 python3 -m harness score runs/<run>/audit
 ```
@@ -141,6 +233,7 @@ python3 -m harness mutate --alerts data/alerts.jsonl --truth data/truth.jsonl --
 - If the summary names fields or event types your logs never had (tickets, on a corpus without them), add them to the contract you replay with, or the agent will not know to look.
 - Mutants of one source alert are not independent samples. The summary prints how many source alerts each variant came from; judge the KPI intervals by that number.
 - On corpora where every row carries the ID of the server that wrote it (`agent.id`, `host.name` in Wazuh), `session_replay` keeps that ID, because a log line without it could not exist. The sign that remains is a new address while the real one is active, then a persistence step.
+- Some `benign_authorized_change` mutants contradict their label: the approved change comes from the usual device but reuses the session of an odd sign-in with no device, so the logs show a session replay. `--verify gated` refuses these (4 of 25 in one 200-mutant `soclab` set). Read them before you count them as false vetoes.
 - Histories are capped at about 90 events per mutant, so event counts are lower than in the source. `mutation_manifest.json` holds the settings, the detected fields and where every mutant came from; it contains the answers, so keep it away from the agent.
 
 ## KPIs
@@ -154,7 +247,7 @@ Each alert ends either closed (no human sees it) or escalated, and the truth fil
 | `fitness` | `w_miss x missed + needless` (default `w_miss` 20: one missed attack costs as much as 20 needless escalations). Lower is better. |
 | `escalation_precision` | caught / escalated: how much of the analyst queue is real. |
 | `raw_missed`, `raw_needless` | the investigator alone: attacks its first verdict would have closed, benign alerts it escalated. |
-| `verifier_saves` | malicious alerts the investigator proposed to close and verification stopped (integrity, policy, skeptic veto, or a follow-up that changed its mind). |
+| `verifier_saves` | malicious alerts the investigator proposed to close and verification stopped (integrity, gates, policy, skeptic veto, or a follow-up that changed its mind). |
 | `verifier_false_vetoes`, `verifier_precision` | benign closes verification sent to a person anyway; saves / (saves + false vetoes). `verifier_by_layer` splits both by layer. |
 | `followups_triggered`, `followups_closed` | alerts where the skeptic asked a question, and how many of those still closed. |
 | `runaways` | replies cut off by `max_tokens` before an answer (reasoning loops). |
@@ -176,26 +269,28 @@ Delayed-audit KPIs (`audit_summary.json`, `score <run> --audit <dir>` or `score 
 | `post_close_window_queried`, `excluded_rows_retrieved`, `audit_leakage_violations` | audits that looked past the initial close; excluded rows that reached the auditor (must be 0); rows after `audit_as_of` (must be 0) |
 | `audit_seconds_p50/p90`, `tokens_per_audit` | audit cost |
 
-Breakdowns by `module`, `source`, `rule_id`, `severity` and truth `variant`. Thresholds (`--max-miss-rate`, `--min-auto-close`, `--max-tool-err-rate`, `--max-runaways`, `--max-leakage`) make `score`, `compare` and `check-policy` exit 1 on a regression, for CI or scheduled cross-environment runs. `--split dev|holdout` takes a stable hashed split, so tuning never touches the holdout.
+Breakdowns by `module`, `source`, `rule_id`, `severity` and truth `variant`. Thresholds (`--max-miss-rate`, `--min-auto-close`, `--max-tool-err-rate`, `--max-runaways`, `--max-leakage`) make `score`, `compare`, `check-policy` and `check-gates` exit 1 on a regression, for CI or scheduled cross-environment runs. `--split dev|holdout` takes a stable hashed split, so tuning never touches the holdout.
 
 ## Data formats
 
 - `alerts.jsonl`: `alert_id`, `time`, `module`, `rule_id` required; `source`, `severity`, `rule_name`, `title`, `description`, `entities` (`principal`, `asset`, `session`, `origin`, `target`, `resource`) and `event_ids` recommended. Disposition, status and note fields are stripped on load.
 - `truth.jsonl`: `alert_id`, `label` (`malicious` or `benign`), optional `variant`.
 - `events.jsonl` (offline replay only): JSON events with `@timestamp`, flat dotted or nested keys.
-- A run directory holds `cases.jsonl` (full trace per alert: every reply, query, returned row, each proposed verdict, integrity, policy and skeptic decisions with their cost, outcome), `run_meta.json` (models, prompt, skeptic prompt and contract hashes, verify mode, split, clock window) and `summary.json`.
+- A run directory holds `cases.jsonl` (full trace per alert: every reply, query, returned row, each proposed verdict, integrity, gate, policy and skeptic decisions with their cost, outcome), `run_meta.json` (models, prompt, skeptic prompt and contract hashes, verify mode, split, clock window) and `summary.json`.
 - An audit directory (default `<run>/audit`) holds `audit_cases.jsonl` (per audited close: the prior close as shown, every reply, query and row, decision, cause, initial-reasoning judgement, post-close findings, cost), `audit_meta.json` (triage run, sample and seed, clock, exclusion, auditor model and prompt hashes) and `audit_summary.json`.
 
 ## What has and has not been measured
 
 - **Autonomous triage + delayed audit (qwen4 for both passes, 510 live alerts on 4 suites):** autonomous triage auto-closed 73.1% of benign alerts (274/375) and missed 8/135 attacks. The legacy 13-rule gate scored 63.2% and 1/135. The +6 h audit reopened all 4 attacks whose malicious step happened after the triage clock (`own_home_oauth_grab`), with 0 false alarms on 64 audited benign closes. It caught 0 of 4 attacks the investigator had misjudged on evidence it could already see, which is why the auditor should be a different model family. Net as run: 4/135 missed at 73.1% auto-close. The opt-in same-model inline skeptic (`--verify skeptic`) was measured live on the same 510 alerts: 7/135 missed at 62.7% auto-close and p50 10.2 s per alert, so it cost the legacy gate's throughput without its safety. Details, Wilson CIs and caveats: [`benchmarks/BENCHMARK_REPORT.md`](benchmarks/BENCHMARK_REPORT.md#agent-first--delayed-deep-re-audit-2026-12-22).
-- **Earlier gated stacks:** the deterministic-gate history (paired suites, gate ablations, the 1,000-alert stress test) is kept in the same report.
+- **The eight close gates, replayed on recorded closes (2026-12, no new model calls):** over 52 recorded `qwen4` runs on synthetic and `soclab` data, the gates refused 25 of 70 closed attacks (session 15, weak ticket 6, injection 5, look-alike 1; some hit two) and wrongly refused 51 of 3,040 correct closes (1.7%). The runs repeat many of the same alerts, so read these as rough rates, not as independent samples. Most wrong refusals came from injected text (41), and those inspected came from another incident's rows that a broad search had picked up. The other 45 attacks got past the gates: they are a floor, not a detector. No live run with `--verify gated` and a real model has been measured yet.
+- **Earlier gated stacks:** the history of an older, different set of gates (paired suites, gate ablations, the 1,000-alert stress test) is kept in the same report.
 - **Not yet measured on live production telemetry:** All benchmarks so far are on synthetic 5-module corpora and `soclab` identity/M365 suites. Real false-veto and miss rates must be measured against your own historical detections using `AGENTS.md`.
-- **Backends & templates:** The Anthropic, Bedrock and Gemini providers are tested against mock servers / fake `boto3`, and the `cli` provider against stand-in commands, not live endpoints. The SIEM adapters in `adapters/template_siem.py` are starting points.
+- **Backends & templates:** The Anthropic, Bedrock and Gemini providers are tested against mock servers / fake `boto3`, and the `cli` provider against stand-in commands, not live endpoints. The SIEM adapters in `adapters/template_siem.py` are starting points: their requests are tested against stand-in replies, never a live SIEM. The MCP and HTTP servers are tested over real pipes and loopback sockets, not yet inside each named AI product.
 
 ## Layout
 
 ```text
+SKILL.md                           the whole analyst in one file, for any AI agent
 AGENTS.md                          runbook for a work agent
 assets/alert-lifecycle.svg         animated alert lifecycle diagram (README.md)
 assets/harness-internals.svg       animated 3-layer harness internals diagram (README.md)
@@ -207,10 +302,11 @@ prompts/skeptic-verifier.md        layer 3 opt-in inline verifier prompt (--veri
 prompts/delayed-audit.md           layer 4 delayed deep re-audit prompt (audit command)
 config/policy.yaml                 optional org guardrails (copy to policy.local.yaml)
 config/models.json                 model profiles (secrets by env var or file path only)
-harness/                           runner, staged engine, watch loop, audit, adapter base + JSONL replay, integrity, skeptic, policy, models, scorer, CLI
-adapters/template_siem.py          LogScale / Splunk / Sentinel / Elastic starting points
+harness/                           runner, staged engine, watch loop, audit, adapter base + JSONL replay, integrity, gates, skeptic, policy, models, scorer, CLI,
+                                   box session with its MCP and HTTP servers
+adapters/template_siem.py          LogScale / Splunk / Sentinel / Elastic starting points (--adapter splunk, ...)
 benchmarks/                        5-module generator, soclab importer, and BENCHMARK_REPORT.md
 examples/sample_historical/        6-alert, 3-module sample with its contract and an example policy
 examples/crowdstrike-mixed-contract.md
-tests/                             374-test stdlib unittest suite (pytest also collects it)
+tests/                             stdlib unittest suite (pytest also collects it)
 ```
