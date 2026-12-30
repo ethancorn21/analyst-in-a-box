@@ -5,7 +5,7 @@ import os
 import threading
 from collections import OrderedDict
 
-from . import __version__, probe, watch
+from . import __version__, probe, purple, soc, watch
 from .adapter import AdapterError, SIEMAdapter
 from .audit import sampled
 from .clock import iso, parse_duration, parse_time
@@ -17,6 +17,7 @@ from .runner import as_of_for, check_alert, finalize, new_case, propose, strip_l
 from .schema import strip_comments
 from .staged import clean_hypotheses, decision_record, model_text, text_list, triage_alert
 from .verify import Verifier
+from .world import CONNECTOR_CATALOG, WorldModel, audit_permissions as world_audit
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SKILL_PATH = os.path.join(ROOT, "SKILL.md")
@@ -24,6 +25,8 @@ CONTRACT_TEMPLATE = os.path.join(ROOT, "templates", "adapter-contract.template.m
 MIN_CONFIDENCE = 0.80
 RECORDED_ROWS = 1000
 KEPT_CASES = 500
+HUNTS, DETECTIONS, PLANS, PURPLE = "hunts.jsonl", "detections.jsonl", "response_plans.jsonl", "purple.jsonl"
+SOC_KEYS = {HUNTS: ("record_id",), DETECTIONS: ("detection_id",), PLANS: ("plan_id",), PURPLE: ("source", "finding_id")}
 CONTRACT_CHARS = 200_000
 ACTION_VERDICTS = {"auto_close": "non_malicious", "close": "non_malicious", "closed": "non_malicious", "escalate_tp": "malicious",
                    "escalate_human": "idk", "escalate_analyst": "idk"}
@@ -46,6 +49,16 @@ class Conflict(BoxError):
 
 class NotConfigured(BoxError):
     status = 503
+
+
+@contextlib.contextmanager
+def input_errors():
+    try:
+        yield
+    except BoxError:
+        raise
+    except ValueError as error:
+        raise BoxError(str(error))
 
 
 def read_text(path):
@@ -154,6 +167,7 @@ class AnalystBox:
         self.cases, self.decided, self.in_flight = OrderedDict(), {}, set()
         self.contract, self.verifier, self.bench = "", None, None
         self.apply_contract(contract or "")
+        self.world, self.soc_records = WorldModel(state_dir), {name: OrderedDict() for name in SOC_KEYS}
         self.state = watch.State(state_dir) if state_dir else None
         if self.state:
             self.restore()
@@ -162,6 +176,9 @@ class AnalystBox:
         for name in (watch.DECISIONS, watch.CASES, watch.QUEUE):
             watch.repair_last_line(self.state.path(name))
         self.decided = {str(record["alert_id"]): record["action"] for record in self.state.records(watch.DECISIONS)}
+        for name, kept in self.soc_records.items():
+            watch.repair_last_line(self.state.path(name))
+            kept.update((self.soc_key(name, record), record) for record in self.state.records(name))
 
     def apply_contract(self, text):
         verifier = self.make_verifier(text)
@@ -181,6 +198,9 @@ class AnalystBox:
                     "evidence": "query_siem and record_evidence" if self.adapter else "record_evidence (search with your own tools, then record the rows)",
                     "contract_configured": bool(self.contract.strip()), "auto_triage": self.bench is not None, "window": self.window,
                     "open_cases": [key for key, opened in self.cases.items() if opened.decided is None], "decided": len(self.decided),
+                    "soc": {"detected_stack": self.world.detected_stack, "connected_stack": self.world.connected_stack, "autonomy_tier": self.world.autonomy_tier,
+                            "permission_posture": self.world.permission_audit["posture"], "hunts": len(self.soc_records[HUNTS]),
+                            "detections": len(self.soc_records[DETECTIONS]), "response_plans": len(self.soc_records[PLANS]), "purple_findings": len(self.soc_records[PURPLE])},
                     "state_dir": self.state.folder if self.state else None, "warnings": self.warnings()}
 
     def instructions(self):
@@ -411,6 +431,99 @@ class AnalystBox:
         if audit_due:
             self.attempt(watch.QUEUE, lambda: self.state.append(watch.QUEUE, {**case, "decision": decision, "audit_due": audit_due}))
 
+    @staticmethod
+    def soc_key(name, record):
+        return tuple(str(record[field]) for field in SOC_KEYS[name])
+
+    def keep(self, name, record):
+        with self.lock:
+            key = self.soc_key(name, record)
+            self.soc_records[name].pop(key, None)
+            self.soc_records[name][key] = record
+            if self.state:
+                self.attempt(name, lambda: self.state.append(name, record))
+        return record
+
+    def soc_discover(self, tools=None, env_keys=None, signals=None, scopes=None):
+        with input_errors(), self.lock:
+            return self.world.discover(others_tools(tools), env_keys, signals, scopes, type(self.adapter).__name__ if self.adapter else None)
+
+    def audit_permissions(self, tools=None, scopes=None, detected_stack=None, connected_stack=None):
+        with input_errors(), self.lock:
+            return world_audit(others_tools(tools), scopes, self.world.detected_stack if detected_stack is None else detected_stack,
+                               self.world.connected_stack if connected_stack is None else connected_stack)
+
+    def documents(self):
+        return {**self.world.render_markdown(), purple.PURPLE_DOC: purple.render_purple(self.soc_records[PURPLE].values())}
+
+    def get_world_model(self):
+        with self.lock:
+            return {"world": self.world.to_dict(), "documents": self.documents(), "saved_in": self.world.state_dir or "memory only: copy the documents before the server stops"}
+
+    def update_world_model(self, **changes):
+        with input_errors(), self.lock:
+            before = self.world.autonomy_tier
+            self.world.update(**changes)
+            raised = self.world.autonomy_tier > before
+            return {**self.get_world_model(), "notice": "The autonomy tier was raised. Only the operator may decide that: confirm it with them now." if raised else None}
+
+    def correlate_incidents(self, alerts=None, window="4h"):
+        with input_errors():
+            given = self.sourced_alerts() if alerts is None else alerts
+            incidents = soc.correlate_incidents(given, window, self.world.corporate_egress)
+        return {"incidents": incidents, "alerts": sum(item["alert_count"] for item in incidents), "notice": UNTRUSTED}
+
+    def plan_hunts(self, focus=None):
+        with input_errors(), self.lock:
+            return soc.plan_hunts(self.contract, self.world, focus)
+
+    def record_hunt(self, **given):
+        with input_errors(), self.lock:
+            record = self.keep(HUNTS, soc.record_hunt(**given))
+            if record["outcome"] == "blind_spot":
+                self.world.add_blind_spots([f"Hunt {record['hunt_id']}: {record['summary']}"])
+            return record
+
+    def assess_purple_finding(self, finding, evidence_queries=None, alerts=None, decisions=None):
+        with input_errors():
+            if evidence_queries is None and self.adapter is not None:
+                evidence_queries = purple.gather_evidence(self.adapter, finding)
+            if alerts is None and self.alert_source:
+                alerts = self.sourced_alerts()
+            with self.lock:
+                known = dict(self.decided) if decisions is None else decisions
+                assessment = self.keep(PURPLE, purple.assess_finding(finding, evidence_queries, alerts, known, self.contract))
+                spot = [f"{assessment['title']} ({assessment['source']} {assessment['finding_id']}): nothing was logged"]
+                if assessment["status"] == purple.UNLOGGED:
+                    self.world.add_blind_spots(spot)
+                elif assessment["status"] != purple.NOT_ASSESSED:
+                    self.world.clear_blind_spots(spot)
+                if self.state:
+                    self.attempt(purple.PURPLE_DOC, lambda: watch.replace_file(self.state.path(purple.PURPLE_DOC), self.documents()[purple.PURPLE_DOC]))
+        return {**assessment, "notice": UNTRUSTED}
+
+    def purple_summary(self):
+        with self.lock:
+            kept = list(self.soc_records[PURPLE].values())
+            return {**purple.purple_summary(kept), "findings_assessed": [{name: item[name] for name in ("finding_id", "source", "title", "technique", "status")} for item in kept],
+                    "markdown": purple.render_purple(kept)}
+
+    def draft_detection(self, **given):
+        with input_errors():
+            return self.keep(DETECTIONS, soc.draft_detection(**given))
+
+    def draft_response_plan(self, alert_or_incident, verdict, actions):
+        with input_errors(), self.lock:
+            plan = soc.draft_response_plan(alert_or_incident, verdict, actions, self.world)
+            named = [str(value) for value in alert_or_incident.get("alert_ids") or [alert_or_incident.get("alert_id")]]
+            decided = [self.decided[value] for value in named if value in self.decided]
+            if decided and "escalate_tp" not in decided:
+                raise Conflict(f"{plan['about']} was decided {', '.join(sorted(set(decided)))}, not escalate_tp: a person must reopen it first")
+            plan["warnings"] = [] if decided else ["No escalate_tp decision is recorded in this box for it: the verdict is the caller's claim."]
+            if self.world.autonomy_tier < 2:
+                plan["warnings"].append(f"The autonomy tier is {self.world.autonomy_tier}: draft containment only because the operator asked for it.")
+            return self.keep(PLANS, plan)
+
     def attempt(self, label, action):
         try:
             action()
@@ -481,6 +594,33 @@ CLOSE_FIELDS = {
     "red_lines": text_items("Every red line that holds, or empty."),
     "hypotheses": open_object("malicious and non_malicious hypotheses."), "deciding_question": text("The one question on which they differ."),
 }
+TOOL_LIST = {"type": "array", "description": "Every tool attached to you, as its MCP or OpenAPI definition gives it.", "items": {
+    "type": "object", "required": ["name"], "additionalProperties": True, "properties": {
+        "name": text("Tool name."), "description": text("Tool description."), "annotations": open_object("MCP hints, such as readOnlyHint and destructiveHint.")}}}
+SCOPES = text_items("API scopes, roles or permissions the agent's credentials hold.")
+PLATFORM_IDS = f"Platform ids: {', '.join(CONNECTOR_CATALOG)}."
+ALERTS = object_list("Alerts with alert_id, time, module, severity and entities. Default: the box's own alert source.")
+WORLD_FIELDS = {
+    "org_domains": text_items("Domains the organization owns, as the operator stated them. Never a guess."), "approved_partners": text_items("Outside parties approved to receive data."),
+    "corporate_egress": text_items("Shared office, VPN and proxy addresses or ranges. They never link alerts into one incident."),
+    "known_automation": text_items("Service accounts and what they do."), "crown_jewels": text_items("Systems, data and accounts that matter most."),
+    "blind_spots": text_items("What is not logged or not connected."),
+    "known_good": {"type": "array", "description": "Verified recurring benign patterns. Never a reason to skip evidence.", "items": {
+        "type": "object", "required": ["pattern", "evidence"], "additionalProperties": False, "properties": {
+            "pattern": text("What recurs."), "evidence": text("The ticket, change or rows that prove it."), "approved_by": text("Who confirmed it."), "review_by": text("When to check it again.")}}},
+    "autonomy_tier": {"type": "integer", "enum": [0, 1, 2], "description": "0 advisory, 1 gated auto-close, 2 gated containment drafts. Only the operator may raise it."},
+    "connected_stack": text_items(f"Platforms with working read-only access. {PLATFORM_IDS}"), "detected_stack": text_items(f"Platforms that exist here. {PLATFORM_IDS}"),
+}
+FINDING = {"type": "object", "description": "One finding from an authorized pentest or attack simulation.", "required": ["finding_id", "time_start", "entities"], "additionalProperties": True,
+           "properties": {"finding_id": text("The finding's own ID."), "source": text("Where it came from, for example horizon3_nodezero, pentera, atomic_red_team or manual_pentest."),
+                          "title": text("What was done."), "technique": text("ATT&CK technique ID."), "severity": text("Severity in the report."), "time_start": text("Start, ISO-8601 UTC."),
+                          "time_end": text("End, ISO-8601 UTC. Default: time_start."), "entities": open_object("Exact hosts, accounts and addresses, by role."),
+                          "indicators": text_items("Text that only this step would leave in a log, such as a process name."), "queries": text_items("Searches for the connected SIEM. Default: one per entity."),
+                          "description": text("Free text from the report.")}}
+EVIDENCE = {"type": "array", "description": "Searches you ran for this finding, failed ones included. Default: the box searches when a SIEM is connected.", "items": {
+    "type": "object", "additionalProperties": True, "properties": {
+        "query": QUERY, "rows": object_list("Every row returned, unedited."), "error": text("The error, when the search failed."), "truncated": flag("True when more rows matched.")}}}
+DECISIONS = object_list("Triage results: alert_id and action. Default: the decisions made in this box.")
 
 
 def configure_contract(box, contract=None, sample_rows=None, sample_query=None, dialect=""):
@@ -513,9 +653,55 @@ OPERATIONS = {operation.name: operation for operation in (
               ("alert_id", "proposal"), lambda box, **given: box.evaluate_case_gates(**given)),
     Operation("submit_verdict", "Submit the final verdict. A close that fails any gate is escalated. Obey the returned action.", {"alert_id": ALERT_ID, **CLOSE_FIELDS},
               ("alert_id", "verdict", "reason"), lambda box, **given: box.submit_verdict(**given), False),
+    Operation("soc_discover", "Start here. Find the security stack from attached tools, environment variable names and observed signals, audit your own permissions, and get the "
+              "onboarding questions and the unlock menu. Pass variable names only, never values.",
+              {"tools": TOOL_LIST, "env_keys": text_items("Environment variable names. Never send values."), "signals": text_items("Software, log sources or documents seen here."), "scopes": SCOPES}, (),
+              lambda box, **given: box.soc_discover(**given), False),
+    Operation("audit_permissions", "Check attached tools and scopes for rights that read-only triage and hunting do not need, and list what is detected but not connected. Nothing is stored.",
+              {"tools": TOOL_LIST, "scopes": SCOPES, "detected_stack": text_items(PLATFORM_IDS), "connected_stack": text_items(PLATFORM_IDS)}, (),
+              lambda box, **given: box.audit_permissions(**given)),
+    Operation("get_world_model", "Read what is known about this environment, with its Markdown documents: world model, coverage map, known good and purple team.", {}, (),
+              lambda box: box.get_world_model()),
+    Operation("update_world_model", "Record facts the operator confirmed. Each field you pass replaces the old value; the others stay.", WORLD_FIELDS, (),
+              lambda box, **given: box.update_world_model(**given), False),
+    Operation("correlate_incidents", "Group alerts that share a user, device, session, address or resource within a time window into incidents. Each alert still needs its own verdict.",
+              {"alerts": ALERTS, "window": text("Longest gap between two linked alerts, such as 4h (default).")}, (), lambda box, **given: box.correlate_incidents(**given)),
+    Operation("plan_hunts", "Plan read-only threat hunts with this environment's own field names. A hunt whose logs are missing comes back as a blind spot.",
+              {"focus": text_items("Hunt ids or words from their titles. Default: every hunt.")}, (), lambda box, **given: box.plan_hunts(**given)),
+    Operation("record_hunt", "Record what a hunt found. A hit comes back as an alert that start_case can open.",
+              {"hunt_id": text("The id from plan_hunts, or a short name of your own."), "outcome": text("hit, clean, blind_spot or inconclusive."), "summary": text("What was searched and what the rows showed."),
+               "queries_run": {"type": "integer", "description": "Searches that ran without error."},
+               "control_rows": {"type": "integer", "description": "Rows returned by a broader search on the same source. A clean result needs more than 0."},
+               "entities": open_object("For a hit: principal, asset, session, origin, target, resource."), "event_ids": text_items("For a hit: the IDs of the deciding events."),
+               "severity": text("informational, low, medium, high or critical. Default medium."), "time": text("For a hit: when it happened, ISO-8601 UTC."), "module": text("The log source.")},
+              ("hunt_id", "outcome", "summary"), lambda box, **given: box.record_hunt(**given), False),
+    Operation("assess_purple_finding", "Check one authorized pentest or attack-simulation finding against logs, alerts and triage: caught, not detected, missed by triage or not logged. "
+              "Returns the task that closes the gap.", {"finding": FINDING, "evidence_queries": EVIDENCE, "alerts": ALERTS, "decisions": DECISIONS}, ("finding",),
+              lambda box, **given: box.assess_purple_finding(**given), False),
+    Operation("purple_summary", "Read the purple-team score: how many findings were logged, detected and escalated, and the open gaps.", {}, (), lambda box: box.purple_summary()),
+    Operation("draft_detection", "Check that a detection query is read-only and record it as a draft rule with Sigma metadata. A person enables it.",
+              {"title": text("Rule title."), "dialect": text("sigma, spl, kql, cql, esql, s1ql, yaral, datadog or okta."), "query": text("The rule's search, or Sigma logsource and detection blocks."),
+               "description": text("What it catches and why that matters."), "severity": text("informational, low, medium, high or critical. Default medium."),
+               "mitre": text_items("ATT&CK technique IDs."), "fp_notes": text("Expected false positives and how the rule avoids them."), "source_finding_id": text("The hunt or pentest finding behind it.")},
+              ("title", "dialect", "query", "description"), lambda box, **given: box.draft_detection(**given), False),
+    Operation("draft_response_plan", "Draft containment steps with blast radius, rollback and checks for a confirmed attack. A person approves and runs every step; nothing is executed.",
+              {"alert_or_incident": open_object("The alert or incident, with its entities."), "verdict": text("escalate_tp or malicious."),
+               "actions": object_list(f"Steps: action ({', '.join(soc.RESPONSE_ACTIONS)}) and target.")}, ("alert_or_incident", "verdict", "actions"),
+              lambda box, **given: box.draft_response_plan(**given), False),
     Operation("auto_triage", "Let the box's own model investigate and decide one alert end to end.", {"alert": ALERT, "alert_id": ALERT_ID}, (),
               lambda box, **given: box.auto_triage(**given), False),
 )}
+
+
+def others_tools(tools):
+    if not isinstance(tools, list):
+        return tools
+    return [tool for tool in tools if not (isinstance(tool, dict) and is_own_tool(str(tool.get("name") or ""), tool.get("description")))]
+
+
+def is_own_tool(name, description):
+    operation = OPERATIONS.get(name.rpartition("__")[2])
+    return operation is not None and operation.summary == description
 
 
 def operations_for(box):

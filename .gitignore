@@ -8,6 +8,7 @@ venv/
 
 runs/
 .analyst-box/
+.soc-box/
 data/
 config/adapter_contract.md
 config/policy.local.yaml

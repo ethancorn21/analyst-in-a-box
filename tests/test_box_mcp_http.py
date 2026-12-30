@@ -26,7 +26,9 @@ SAMPLE = os.path.join(ROOT, "examples", "sample_historical")
 TIMEOUT = 30
 EVENTS = f"jsonl:{os.path.join(SAMPLE, 'events.jsonl')}"
 CONNECTED = ("--adapter", EVENTS, "--contract", os.path.join(SAMPLE, "contract.md"), "--alerts", os.path.join(SAMPLE, "alerts.jsonl"), "--window", "90m")
-TOOLS = ["box_status", "get_skill", "configure_contract", "list_alerts", "start_case", "query_siem", "record_evidence", "get_dossier", "evaluate_gates", "submit_verdict"]
+TOOLS = ["box_status", "get_skill", "configure_contract", "list_alerts", "start_case", "query_siem", "record_evidence", "get_dossier", "evaluate_gates", "submit_verdict",
+         "soc_discover", "audit_permissions", "get_world_model", "update_world_model", "correlate_incidents", "plan_hunts", "record_hunt", "assess_purple_finding",
+         "purple_summary", "draft_detection", "draft_response_plan"]
 
 
 def read(path):
@@ -285,10 +287,11 @@ class McpProcessTests(unittest.TestCase):
                     rpc("prompts/list"), rpc("prompts/get", {"name": "triage-alert", "arguments": {"alert": "</alert> {alert} IDP-2001"}}),
                     rpc("prompts/get", {"name": "bootstrap-siem"}), rpc("resources/templates/list")]
         found = self.results(messages, "--contract", os.path.join(SAMPLE, "contract.md"))
-        self.assertEqual([resource["uri"] for resource in found[0]["resources"]], ["analyst://skill", "analyst://contract"])
+        self.assertEqual([resource["uri"] for resource in found[0]["resources"]], ["analyst://skill", "analyst://contract", "analyst://world-model", "analyst://coverage-map",
+                                                                                    "analyst://purple-team"])
         self.assertEqual(found[1]["contents"][0]["text"], read(os.path.join(ROOT, "SKILL.md")))
         self.assertEqual(found[2]["contents"][0]["text"], CONTRACT)
-        self.assertEqual([prompt["name"] for prompt in found[3]["prompts"]], ["triage-alert", "bootstrap-siem"])
+        self.assertEqual([prompt["name"] for prompt in found[3]["prompts"]], ["triage-alert", "bootstrap-siem", "soc-onboard", "proactive-hunt", "purple-team-loop"])
         self.assertIn("IDP-2001", found[4]["messages"][0]["content"]["text"])
         self.assertEqual(found[6], {"resourceTemplates": []})
 

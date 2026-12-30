@@ -2,7 +2,7 @@ import json
 import re
 
 RESULT_CHARS = 8000
-FRAME_TAG = re.compile(r"<(?=/?(?:tool_result|alert|investigation|proposed_close|followup)\b)", re.I)
+FRAME_TAG = re.compile(r"<(?=/?(?:tool_result|alert|findings|investigation|proposed_close|followup)\b)", re.I)
 
 
 def unframe(text):

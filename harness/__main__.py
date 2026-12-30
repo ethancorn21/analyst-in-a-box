@@ -9,7 +9,7 @@ import sys
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
-from . import __version__, audit, mutate, probe, scorer, watch
+from . import __version__, audit, mutate, probe, purple, scorer, watch
 from .adapter import AdapterError, load_adapter
 from .box_session import MIN_CONFIDENCE, AnalystBox, gate_payload
 from .clock import iso, parse_duration, parse_time
@@ -42,6 +42,7 @@ DEFAULT_MODELS = first_existing("config/models.local.json", "config/models.json"
 DEFAULT_CONTRACT = os.path.join(ROOT, "config", "adapter_contract.md")
 CONTRACT_TEMPLATE = os.path.join(ROOT, "templates", "adapter-contract.template.md")
 HOOK_TIMEOUT = 60
+SOC_DIR = ".soc-box"
 QUEUE_DELAY = timedelta(hours=6)
 
 
@@ -797,6 +798,81 @@ def cmd_serve(args):
     return run_box(args, serve)
 
 
+def read_items(path, name):
+    found = alerts_in(sys.stdin.read() if path == "-" else read_optional(path))
+    if len(found) == 1 and isinstance(found[0], dict) and isinstance(found[0].get(name), list):
+        found = found[0][name]
+    if not all(isinstance(item, dict) for item in found):
+        raise UsageError(f"{path}: expected {name} as a JSON list or JSON lines")
+    return found
+
+
+def print_result(args, result, lines):
+    print(json.dumps(result, indent=1, default=str) if args.json else "\n".join(lines))
+    return 0
+
+
+@contextlib.contextmanager
+def soc_box(state_dir, contract="", adapter=None):
+    with watch.State(state_dir).locked() if state_dir else contextlib.nullcontext():
+        yield AnalystBox(contract, adapter, state_dir=state_dir, note=note)
+
+
+def existing_state(args):
+    return args.state_dir or (SOC_DIR if os.path.isdir(SOC_DIR) else None)
+
+
+def cmd_soc_discover(args):
+    tools = read_items(args.tools, "tools") if args.tools else None
+    with soc_box(args.state_dir or SOC_DIR) as box:
+        found = box.soc_discover(tools, [] if args.no_env else sorted(os.environ), args.signals, args.scopes)
+        folder = box.world.state_dir
+    audit = found["permission_audit"]
+    lines = ["Security stack:"] + [f"  {item['name']}: {'connected' if item['connected'] else 'found, no confirmed access'} ({', '.join(name for names in item['evidence'].values() for name in names)})"
+                                   for item in found["detected_stack"]]
+    lines += [] if found["detected_stack"] else ["  nothing recognised"]
+    lines += ["", f"Permissions: {audit['posture']}"] + [f"  - {advice}" for advice in audit["recommendations"]]
+    for item in audit["under_provisioned"]:
+        lines += ["", f"To connect {item['name']}:", f"  MCP: {item['connection_options']['mcp']}", f"  API: {item['connection_options']['rest_api']}"]
+        lines += [f"  Risk: {risk}" for risk in item["security_tradeoffs"]]
+    lines += ["", "Unlock menu:"] + [f"  {item['number']}. {item['title']} [{item['status']}]: {item['next']}" for item in found["unlock_menu"]]
+    lines += ["", "Questions for you:"] + [f"  - {item['question']}" for item in found["onboarding_questions"]]
+    return print_result(args, found, lines + ["", f"Written to {os.path.join(folder, 'world-model.md')} and coverage-map.md. {found['notice']}"])
+
+
+def cmd_soc_correlate(args):
+    with soc_box(existing_state(args)) as box:
+        found = box.correlate_incidents(read_items(args.alerts, "alerts"), args.window)
+    lines = [f"{found['alerts']} alert(s) in {len(found['incidents'])} incident(s)"]
+    for item in found["incidents"]:
+        lines += ["", f"{item['incident_id']}  {item['severity']}  {', '.join(item['alert_ids'])}  ({', '.join(item['modules'])})", f"  {item['recommended_focus']}"]
+    return print_result(args, found, lines)
+
+
+def cmd_soc_hunts(args):
+    with soc_box(existing_state(args), box_contract(args.contract)[1]) as box:
+        found = box.plan_hunts(args.focus)
+    lines = [f"Query language: {found['dialect']}"]
+    for hunt in found["hunts"]:
+        lines += ["", f"{hunt['hunt_id']} [{hunt['status']}] {hunt['title']}"] + [f"  blind spot: {reason}" for reason in hunt["blind_spot_reasons"]] + [f"  note: {text}" for text in hunt["notes"]]
+        lines += [f"  {number}. {step}" for number, step in enumerate(hunt["steps"], 1)] if hunt["status"] == "ready" else []
+    return print_result(args, found, lines)
+
+
+def cmd_soc_purple(args):
+    make_adapters_importable()
+    findings = read_items(args.findings, "findings")
+    alerts = read_items(args.alerts, "alerts") if args.alerts else None
+    decisions = read_items(args.decisions, "decisions") if args.decisions else None
+    adapter = load_adapter(args.adapter, options_from(args.adapter_opt)) if args.adapter else None
+    with soc_box(args.state_dir or SOC_DIR, box_contract(args.contract)[1], adapter) as box:
+        assessed = [box.assess_purple_finding(finding, finding.get("evidence_queries"), alerts, decisions) for finding in findings]
+        summary = box.purple_summary()
+        folder = box.world.state_dir
+    lines = [summary["markdown"].rstrip()] + [f"note: {item['finding_id']}: {text}" for item in assessed for text in item["notes"]]
+    return print_result(args, {"assessments": assessed, "summary": summary}, lines + ["", f"Written to {os.path.join(folder, purple.PURPLE_DOC)}"])
+
+
 def cmd_validate(args):
     problems, notes = [], []
     raw = read_jsonl(args.alerts)
@@ -1114,6 +1190,38 @@ def build_parser():
     p.add_argument("--token-env", help="name of the environment variable that holds the bearer token clients must send")
     p.add_argument("--public-url", help="the URL clients use, for the OpenAPI servers entry, when behind a proxy or tunnel")
     p.set_defaults(func=cmd_serve)
+
+    actions = sub.add_parser("soc", help="run the proactive SOC jobs: discover, correlate, hunts, purple").add_subparsers(dest="soc_action", required=True)
+
+    def soc_action(name, func, help_text, state_help):
+        p = actions.add_parser(name, help=help_text)
+        p.add_argument("--state-dir", help=state_help)
+        p.add_argument("--json", action="store_true", help="print the full result as JSON")
+        p.set_defaults(func=func)
+        return p
+    writes, reads = f"where the world model and its Markdown files are kept (default {SOC_DIR})", f"read the world model from here (default {SOC_DIR} when it exists)"
+
+    p = soc_action("discover", cmd_soc_discover, "find the security stack, audit permissions and print the unlock menu", writes)
+    p.add_argument("--signals", nargs="*", help="software, log sources or products seen here")
+    p.add_argument("--tools", help='JSON file of attached tools: a list, or an MCP tools/list result {"tools": [...]}')
+    p.add_argument("--scopes", nargs="*", help="API scopes, roles or permissions the agent holds")
+    p.add_argument("--no-env", action="store_true", help="do not look at environment variable names (values are never read)")
+
+    p = soc_action("correlate", cmd_soc_correlate, "group related alerts into incidents", reads)
+    p.add_argument("--alerts", required=True, help="JSON or JSONL alerts, or - for stdin")
+    p.add_argument("--window", default="4h", help="longest gap between two linked alerts (default 4h)")
+
+    p = soc_action("hunts", cmd_soc_hunts, "plan threat hunts with this environment's field names", reads)
+    p.add_argument("--contract", help="default config/adapter_contract.md when it exists")
+    p.add_argument("--focus", nargs="*", help="hunt ids or words from their titles")
+
+    p = soc_action("purple", cmd_soc_purple, "check authorized pentest findings against logs, alerts and triage", writes)
+    p.add_argument("--findings", required=True, help="JSON or JSONL findings, or - for stdin; each may carry its own evidence_queries")
+    p.add_argument("--alerts", help="JSON or JSONL alerts from the test window")
+    p.add_argument("--decisions", help="Decision JSON lines from triage, such as decisions.jsonl")
+    p.add_argument("--adapter", help=f"search the SIEM for each finding. {ADAPTER_HELP}")
+    p.add_argument("--adapter-opt", action="append", help="key=value passed to the adapter constructor (repeatable)")
+    p.add_argument("--contract", help="default config/adapter_contract.md when it exists")
 
     p = sub.add_parser("watch", help="poll for new alerts around the clock, triage each once, and run due delayed audits")
     source = p.add_mutually_exclusive_group(required=True)
