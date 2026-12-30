@@ -5,8 +5,9 @@ import os
 import re
 import threading
 from collections import OrderedDict
+from datetime import datetime, timezone
 
-from . import __version__, heal, probe, purple, soc, watch
+from . import __version__, engineer, heal, probe, purple, soc, watch
 from .adapter import AdapterError, SIEMAdapter
 from .audit import sampled
 from .clock import iso, parse_duration, parse_time
@@ -26,6 +27,9 @@ CONTRACT_TEMPLATE = os.path.join(ROOT, "templates", "adapter-contract.template.m
 MIN_CONFIDENCE = 0.80
 RECORDED_ROWS = 1000
 KEPT_CASES = 500
+ENGINEERING = "engineering.json"
+ENGINEERING_DOCS = {"detection": (engineer.DETECTION_DOC, "# Detection health\n\nNo audit has run yet. Call audit_rules with the SIEM's rules.\n"),
+                    "siem": (engineer.SIEM_DOC, "# SIEM health\n\nNo audit has run yet. Call audit_siem_health with the log sources and sample events.\n")}
 HUNTS, DETECTIONS, PLANS, PURPLE = "hunts.jsonl", "detections.jsonl", "response_plans.jsonl", "purple.jsonl"
 SOC_KEYS = {HUNTS: ("record_id",), DETECTIONS: ("detection_id",), PLANS: ("plan_id",), PURPLE: ("source", "finding_id")}
 CONTRACT_CHARS = 200_000
@@ -171,7 +175,7 @@ class AnalystBox:
         self.contract, self.verifier, self.bench = "", None, None
         self.apply_contract(contract or "")
         self.world, self.soc_records = WorldModel(state_dir), {name: OrderedDict() for name in SOC_KEYS}
-        self.ledger = heal.HealLedger(state_dir)
+        self.ledger, self.engineering = heal.HealLedger(state_dir), {}
         self.state = watch.State(state_dir) if state_dir else None
         if self.state:
             self.restore()
@@ -183,6 +187,12 @@ class AnalystBox:
         for name, kept in self.soc_records.items():
             watch.repair_last_line(self.state.path(name))
             kept.update((self.soc_key(name, record), record) for record in self.state.records(name))
+        if os.path.exists(self.state.path(ENGINEERING)):
+            self.attempt(ENGINEERING, self.restore_engineering)
+
+    def restore_engineering(self):
+        saved = json.loads(read_text(self.state.path(ENGINEERING)))
+        self.engineering = {name: saved[name] for name in ENGINEERING_DOCS if {"grade", "score", "counts", "markdown"} <= set(saved.get(name) or ())}
 
     def apply_contract(self, text):
         verifier = self.make_verifier(text)
@@ -205,7 +215,7 @@ class AnalystBox:
                     "soc": {"detected_stack": self.world.detected_stack, "connected_stack": self.world.connected_stack, "autonomy_tier": self.world.autonomy_tier,
                             "permission_posture": self.world.permission_audit["posture"], "hunts": len(self.soc_records[HUNTS]),
                             "detections": len(self.soc_records[DETECTIONS]), "response_plans": len(self.soc_records[PLANS]), "purple_findings": len(self.soc_records[PURPLE]),
-                            "heals": len(self.ledger.heals)},
+                            "heals": len(self.ledger.heals), "grade": self.soc_grade()["grade"]},
                     "state_dir": self.state.folder if self.state else None, "warnings": self.warnings()}
 
     def instructions(self):
@@ -577,6 +587,61 @@ class AnalystBox:
         with self.lock:
             return self.ledger.summary()
 
+    def validate_rule(self, rule, **given):
+        with input_errors():
+            found = engineer.validate_rule(rule, contract=self.contract, **given)
+            if found["backtest"]:
+                with self.lock:
+                    self.ledger.record_backtest(found["backtest"])
+            return found
+
+    def suggest_rule_tuning(self, rule, fp_rows, **given):
+        with input_errors():
+            found = engineer.suggest_rule_tuning(rule, fp_rows, shared_values=self.world.corporate_egress, **given)
+            with self.lock:
+                for suggestion in found["suggestions"]:
+                    self.ledger.record_backtest(suggestion["backtest"])
+            return {**found, "notice": UNTRUSTED}
+
+    def audit_rules(self, rules, alerts=None, decisions=None, **given):
+        with input_errors():
+            alerts = self.sourced_alerts() if alerts is None and self.alert_source else alerts
+            with self.lock:
+                decisions = dict(self.decided) if decisions is None else decisions
+            return self.keep_engineering("detection", engineer.audit_rules(rules, alerts, decisions, contract=self.contract, **given))
+
+    def audit_siem_health(self, **given):
+        with input_errors():
+            return self.keep_engineering("siem", engineer.audit_siem_health(contract=self.contract, **given))
+
+    def engineer_rules(self, mode="audit", **given):
+        if mode not in ENGINEER_MODES:
+            raise BoxError(f"mode must be one of {', '.join(ENGINEER_MODES)}")
+        return OPERATIONS[ENGINEER_MODES[mode]].call(self, given)
+
+    def keep_engineering(self, name, report):
+        with self.lock:
+            self.engineering[name] = {**{key: report[key] for key in ("grade", "score", "counts", "markdown")}, "audited_at": iso(datetime.now(timezone.utc))}
+            grade = self.soc_grade()
+            if self.state:
+                self.attempt(ENGINEERING, lambda: self.state.write_json(ENGINEERING, self.engineering))
+                for path, text in ((ENGINEERING_DOCS[name][0], report["markdown"]), (engineer.GRADE_DOC, grade["markdown"])):
+                    self.attempt(path, lambda path=path, text=text: watch.replace_file(self.state.path(path), text))
+            return {**report, "soc_grade": {key: value for key, value in grade.items() if key != "markdown"}, "saved_in": self.state.path(ENGINEERING_DOCS[name][0]) if self.state else None,
+                    "notice": UNTRUSTED}
+
+    def engineering_document(self, name):
+        with self.lock:
+            return self.engineering.get(name, {}).get("markdown") or ENGINEERING_DOCS[name][1]
+
+    def soc_grade(self):
+        with self.lock:
+            actions = list(self.decided.values())
+            counted = {name: actions.count(action) for name, action in (("auto_closed", "auto_close"), ("escalate_tp", "escalate_tp"), ("escalate_human", "escalate_human"))}
+            waiting = sum(opened.decided is None for opened in self.cases.values())
+            return engineer.soc_grade(self.world, self.engineering.get("detection"), self.engineering.get("siem"), purple.purple_summary(self.soc_records[PURPLE].values()), self.ledger.kpis(),
+                                      {**counted, "open": waiting})
+
     def attempt(self, label, action):
         try:
             action()
@@ -682,7 +747,32 @@ POST_CHECK = {"type": "object", "description": "What the retest showed, or rolle
     "before_state": {"description": "The state before the change, such as LOGGED_NOT_DETECTED or the old policy."},
     "after_state": {"description": "The state the retest showed, such as DETECTED_AND_CAUGHT."},
     "approved_by": text("Who approved it. Required when the heal was pending_approval."), "rolled_back": flag("True after the rollback steps were done."), "notes": text("Rows or records that show it.")}}
+RULE_FIELDS = {"rule_id": text("The rule's id in the SIEM."), "name": text("Rule name."), "query": text("The rule's search."),
+               "exclude": {"description": "Events the rule leaves out, such as user.name=\"svc_scanner\" AND source.ip=\"192.0.2.50\". A list holds several exclusions."},
+               "dialect": text("Empty for the replay query language, or spl, kql, cql, esql, s1ql, yaral, sigma, datadog or okta. Native rules are read for fields and exclusions, not run."),
+               "source": text("The log source it reads."), "severity": text("informational, low, medium, high or critical."),
+               "group_by": {"description": "The field, or a list of fields, that the rule counts per."}, "distinct_field": text("Count different values of this field."),
+               "threshold": {"type": "integer", "description": "The smallest count that fires. Default 1."}}
+RULE = {"description": "One detection rule as an object, or only its query text.", "anyOf": [{"type": "object", "properties": RULE_FIELDS, "additionalProperties": True}, {"type": "string"}]}
+RULES = {"type": "array", "description": "Every detection rule, exported from the SIEM or EDR.", "items": {"type": "object", "properties": RULE_FIELDS, "additionalProperties": True}}
+SCHEMA_FIELDS = text_items("Field names that exist in the SIEM. Default: those in the contract and in the rows you pass.")
+SOURCES = {"type": "array", "description": "Log sources and their volume.", "items": {"type": "object", "required": ["name"], "additionalProperties": True, "properties": {
+    "name": text("Source name, as in the events' module or source field."), "enabled": flag("False when collection is turned off."), "last_event": text("Time of the newest event, ISO-8601 UTC."),
+    "daily_events": {"type": "number", "description": "Events in the last day."}, "baseline_daily_events": {"type": "number", "description": "Events on a usual day."},
+    "expected": flag("True when it must be sending; false when silence is fine.")}}}
+SAMPLE_EVENTS = object_list("Whole raw events, unedited: a fair sample from each log source.")
+TP_ROWS = object_list("Raw events of known attacks. No suggestion may stop matching any of them.")
+BENIGN_ROWS = object_list("Whole raw events from ordinary days on the same source, at least 50.")
+FP_LIMIT = {"type": "number", "description": "Largest share of benign rows it may match. Default 0.02."}
+VALIDATE_FIELDS = {"rule": RULE, "schema_fields": SCHEMA_FIELDS, "attack_rows": object_list("Whole raw events of the attack that the rule must catch."), "benign_rows": BENIGN_ROWS, "max_fp_rate": FP_LIMIT}
+TUNE_FIELDS = {"rule": RULE, "fp_rows": object_list("Whole raw events behind the false positives."), "tp_rows": TP_ROWS, "benign_rows": BENIGN_ROWS,
+               "max_exclusions": {"type": "integer", "description": "Most suggestions to return. Default 3."}, "max_fp_rate": FP_LIMIT}
 DECISIONS = object_list("Triage results: alert_id and action. Default: the decisions made in this box.")
+
+
+AUDIT_FIELDS = {"rules": RULES, "alerts": ALERTS, "decisions": DECISIONS, "events": SAMPLE_EVENTS, "schema_fields": SCHEMA_FIELDS,
+                "active_sources": text_items("Names of the log sources that are on. A rule on any other source is dead.")}
+ENGINEER_MODES = {"audit": "audit_rules", "validate": "validate_rule", "tune": "suggest_rule_tuning"}
 
 
 def configure_contract(box, contract=None, sample_rows=None, sample_query=None, dialect=""):
@@ -770,9 +860,24 @@ OPERATIONS = {operation.name: operation for operation in (
     Operation("verify_heal", "Record the retest after a heal was applied. A failed retest returns rollback_required with the exact steps. Also records a finished rollback.",
               {"heal_id": text("The heal_id from plan_heal."), "post_check": POST_CHECK}, ("heal_id", "post_check"), lambda box, **given: box.verify_heal(**given), False),
     Operation("heal_summary", "Read the healing ledger: every planned, blocked, verified and rolled-back heal, the counts, and the healing report.", {}, (), lambda box: box.heal_summary()),
+    Operation("audit_rules", "Grade every detection rule A to F: broken syntax or fields, dead sources, self-blinding exclusions, noise and duplicates. Returns the analyst time wasted and what to fix first.",
+              AUDIT_FIELDS, ("rules",), lambda box, **given: box.audit_rules(**given), False),
+    Operation("validate_rule", "Put one rule through five checks before it ships: read-only and valid, fields exist, exclusions are safe, it catches the attack, and it stays quiet on benign rows.",
+              VALIDATE_FIELDS, ("rule",), lambda box, **given: box.validate_rule(**given), False),
+    Operation("suggest_rule_tuning", "Find exact exclusions or a threshold that quiet a noisy rule and still match every known attack row. Each comes with its backtest and a plan for plan_heal. Refuses when none is safe.",
+              TUNE_FIELDS, ("rule", "fp_rows"), lambda box, **given: box.suggest_rule_tuning(**given), False),
+    Operation("audit_siem_health", "Check the log pipeline: silent sources, broken parsers, renamed fields and the rules they break, late or misdated events, gaps in device and account names, and volume spikes.",
+              {"sources": SOURCES, "events": SAMPLE_EVENTS, "rules": RULES, "as_of": text("The time to judge from, ISO-8601 UTC. Default: now."),
+               "stale_hours": {"type": "number", "description": "Hours without an event before a source counts as silent. Default 24."},
+               "max_lag_seconds": {"type": "number", "description": "Longest accepted delay between an event and its arrival. Default 900."}}, (),
+              lambda box, **given: box.audit_siem_health(**given), False),
     Operation("auto_triage", "Let the box's own model investigate and decide one alert end to end.", {"alert": ALERT, "alert_id": ALERT_ID}, (),
               lambda box, **given: box.auto_triage(**given), False),
 )}
+
+ENGINEER_RULES = Operation("engineer_rules", "Work on detection rules. mode audit grades a whole catalog (rules), validate puts one rule through five checks (rule), and tune quiets a noisy rule without losing a known attack (rule, fp_rows).",
+                           {"mode": {"type": "string", "enum": list(ENGINEER_MODES), "description": "audit (default), validate or tune."}, **AUDIT_FIELDS, **VALIDATE_FIELDS, **TUNE_FIELDS}, (),
+                           lambda box, **given: box.engineer_rules(**given), False)
 
 
 OWN_TOOLS = {name: operation.summary for name, operation in OPERATIONS.items()}

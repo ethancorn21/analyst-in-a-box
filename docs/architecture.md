@@ -1,6 +1,6 @@
 # analyst-in-a-box: how it works
 
-**It is a defensive SOC that any AI agent can run, and a test of whether that AI can be trusted to close security alerts.** Section 7 covers the SOC part: discovery, hunts, purple-team checks, response drafts and self-healing. The sections before it cover the test and the close checks.
+**It is a defensive SOC that any AI agent can run, and a test of whether that AI can be trusted to close security alerts.** Section 7 covers the SOC part: discovery, hunts, rule and log-pipeline engineering, purple-team checks, response drafts and self-healing. The sections before it cover the test and the close checks.
 
 **The test.** You give it alerts your team has already resolved. The AI investigates each one again without seeing the answer, and you get a score: how many real attacks it would have closed, and how many harmless alerts it would have passed to a person.
 
@@ -170,6 +170,10 @@ flowchart TD
     EV["Searches, alerts, decisions"] --> PU
     PU --> ST["Status, next task and purple-team.md"]
     PU -->|"nothing was logged"| WO
+    LG["Rule catalog, raw events, log sources"] --> EN["engineer.py: grades, checks, tunes"]
+    CT --> EN
+    EN --> HE["heal.py: backtest and gates"]
+    EN --> GR["detection-health.md, siem-health.md, soc-grade.md"]
 ```
 
 None of this asks a model: the outside agent does the thinking, and the software keeps the facts and the rules.
@@ -190,6 +194,33 @@ None of this asks a model: the outside agent does the thinking, and the software
 | `LOGGED_NOT_DETECTED` | yes | no | |
 | `BLIND_SPOT_UNLOGGED` | no, and a search worked | no | |
 | `NOT_ASSESSED` | unknown, or the alert has no decision yet | | left out of the rates it cannot answer |
+
+### Detection and SIEM engineering
+
+`engineer.py` judges the rules and the logs under them. Like the rest, it asks no model and changes nothing.
+
+```mermaid
+flowchart TD
+    R["Rule"] --> V["validate_rule: 5 checks"]
+    CAT["Catalog, alerts, decisions, events"] --> A["audit_rules"]
+    V --> A
+    N["False positives, known attacks, ordinary rows"] --> T["Tuner: exact exclusions"]
+    T -->|"matches one attack row"| X["Dropped"]
+    T -->|"keeps every attack"| B["heal.backtest_detection"]
+    B --> P["heal_plan, checked by plan_heal"]
+    S["Sources and events"] --> H["audit_siem_health: 6 failure modes"]
+    H -->|"renamed field"| Q["Migrated rule text"]
+    A & H --> G["soc_grade: 5 pillars"]
+```
+
+| Question | How the software answers it |
+|---|---|
+| Is this field real? | it is in the live rows or `schema_fields`. If only the data guide is known, a missing field means "needs review", because a guide is rarely complete |
+| Can it judge this rule? | the replay language is run. SPL, KQL and other native languages are read by pattern for fields and exclusions. Sigma fields are not judged |
+| Is this exclusion safe? | it needs an exact value on a durable identity, and best a second one. A bare shared account, a wildcard, an attacker-written field, a time or a unique ID is refused |
+| Does tuning lose an attack? | an exclusion that matches one row of `tp_rows` is dropped, then the whole new rule is backtested. Without attack rows there is no `heal_plan` |
+| May a threshold rise? | only through a person: `plan_heal` holds every plan whose action is `tune_threshold`. It cannot see the old threshold, so it relies on that name |
+| How is a score made? | each problem sets a ceiling, and the lowest ceiling is the score. A is 90, B 80, C 70, D 60. An unmeasured pillar caps the SOC at 89, and a failing one at 79 |
 
 ### Self-healing
 
@@ -269,11 +300,12 @@ The rest of this page is for people changing the code. The diagrams are generate
 
 | Module | Imports |
 |---|---|
-| `__main__` | `adapter`, `audit`, `box_session`, `clock`, `gates`, `heal`, `http_server`, `integrity`, `mcp_server`, `models`, `mutate`, `policy`, `probe`, `purple`, `runner`, `scorer`, `skeptic`, `staged`, `verify`, `watch` |
+| `__main__` | `adapter`, `audit`, `box_session`, `clock`, `gates`, `heal`, `http_server`, `integrity`, `mcp_server`, `models`, `mutate`, `policy`, `probe`, `purple`, `query`, `runner`, `scorer`, `skeptic`, `staged`, `verify`, `watch` |
 | `adapter` | `clock`, `query` |
 | `audit` | `adapter`, `clock`, `frame`, `models`, `runner` |
-| `box_session` | `adapter`, `audit`, `clock`, `dossier`, `gates`, `heal`, `policy`, `probe`, `purple`, `query`, `runner`, `schema`, `soc`, `staged`, `verify`, `watch`, `world` |
+| `box_session` | `adapter`, `audit`, `clock`, `dossier`, `engineer`, `gates`, `heal`, `policy`, `probe`, `purple`, `query`, `runner`, `schema`, `soc`, `staged`, `verify`, `watch`, `world` |
 | `dossier` | `frame`, `runner`, `schema` |
+| `engineer` | `adapter`, `clock`, `dossier`, `gates`, `heal`, `probe`, `query`, `schema`, `soc`, `world` |
 | `gates` | `adapter`, `clock`, `integrity`, `policy`, `query`, `schema` |
 | `heal` | `adapter`, `clock`, `dossier`, `gates`, `query`, `soc`, `watch`, `world` |
 | `http_server` | `box_session` |
@@ -339,6 +371,7 @@ Run as `python3 -m harness <command>`.
 | `serve` | `cmd_serve`, `run_box` | serve the box over HTTP with an OpenAPI description |
 | `soc discover`, `soc correlate`, `soc hunts`, `soc purple` | `cmd_soc_discover`, `cmd_soc_correlate`, `cmd_soc_hunts`, `cmd_soc_purple` | the SOC missions from a shell, with no model |
 | `soc heal` | `cmd_soc_heal` | backtest, plan and verify a heal from JSON files, or print the healing report; exit 0 only when nothing is refused or waiting for a person |
+| `soc engineer` | `cmd_soc_engineer` | grade a rule catalog and the log pipeline, validate or tune one rule; exit 1 when a rule fails or has no safe tuning, 2 for bad input |
 | `validate` | `cmd_validate` | check an export for leaked answers and coverage |
 | `schema` | `cmd_schema` | list what an adapter can discover about its data |
 | `probe` | `cmd_probe` | check an adapter and a contract's example query, draft a contract; exit 1 on a problem |
@@ -472,7 +505,8 @@ Time isolates mutants; renaming is a second layer. Shared accounts (`root`), pla
 |---|---|
 | `execute` | run a whole expression: filters, then pipe stages |
 | `run_stage` | `groupBy`, `count`, `select`, `head`, `tail`, `sort` |
-| `compile_filter`, `value_matcher` | `field=value`, comparisons, wildcards, regex, `in()` |
+| `compile_filter`, `value_matcher` | `field=value`, comparisons, wildcards, regex, `in()`, and `not(a="x" b="y")`, which drops a row only when every filter inside matches |
+| `negated_terms` | the filters inside `not(...)`. The model prompt does not mention it; tuned rules use it |
 | `reject_unsupported` | explain why `OR` and parentheses fail |
 | `split_outside`, `unquote`, `field_list` | parsing |
 | `flatten`, `IndexedRow`, `haystack` | dotted keys and fast free-text search |
@@ -516,11 +550,11 @@ Time isolates mutants; renaming is a second layer. Shared accounts (`root`), pla
 | `http_server.py` | `BoxServer`, `Handler` | loopback by default, bearer token, Host check, body limits |
 | `http_server.py` | `ROUTES`, `openapi` | the routes, and the OpenAPI 3.1 document built from them |
 
-#### SOC missions: `world.py`, `soc.py`, `purple.py`, `heal.py`
+#### SOC missions: `world.py`, `soc.py`, `purple.py`, `heal.py`, `engineer.py`
 
 | File | Function or class | Purpose |
 |---|---|---|
-| `world.py` | `CONNECTOR_CATALOG`, `MISSIONS`, `CATEGORIES` | the platforms it knows, with setup, scopes and drawbacks; the six missions of the unlock menu |
+| `world.py` | `CONNECTOR_CATALOG`, `MISSIONS`, `CATEGORIES` | the platforms it knows, with setup, scopes and drawbacks; the missions of the unlock menu that need a platform |
 | `world.py` | `connectors_in`, `connector_id` | whole-word platform matching, longest name first |
 | `world.py` | `audit_permissions`, `classify_tool`, `write_word_in_name`, `write_word_in_scope` | which tools and scopes can change something |
 | `world.py` | `WorldModel` | what is known, saved as JSON and Markdown; `discover`, `update`, `unlock_menu`, `onboarding_questions`, `render_markdown` |
@@ -535,7 +569,13 @@ Time isolates mutants; renaming is a second layer. Shared accounts (`root`), pla
 | `heal.py` | `plan_heal`, `safety_gates`, `rollback_record` | one planned heal through the gates to a status, with its rollback |
 | `heal.py` | `verify_heal` | the retest: healed, rollback required or rolled back |
 | `heal.py` | `HealLedger`, `heal_kpis`, `render_healing` | the append-only log, the proofs this box produced, the counts and `healing-report.md` |
-| all | `WorldError`, `SocError`, `PurpleError`, `HealError` | bad input |
+| `engineer.py` | `validate_rule`, `Review`, `exclusion_risks` | one rule through five checks |
+| `engineer.py` | `audit_rules`, `Audited`, `mark_duplicates`, `priority_fixes` | a grade and status for every rule, and what to fix first |
+| `engineer.py` | `suggest_rule_tuning`, `Tuner`, `Candidate` | exact exclusions that lose no known attack, each with its backtest and plan |
+| `engineer.py` | `audit_siem_health`, `Pipeline`, `rename_field` | six pipeline failure modes, and rule text moved to a renamed field |
+| `engineer.py` | `soc_grade`, `grade_of` | five pillars to one grade |
+| `engineer.py` | `render_detection_health`, `render_siem_health`, `render_soc_grade` | the three Markdown reports |
+| all | `WorldError`, `SocError`, `PurpleError`, `HealError`, `EngineerError` | bad input |
 
 #### Delayed audit: `audit.py`
 

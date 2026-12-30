@@ -13,8 +13,8 @@ WORLD_DOC, COVERAGE_DOC, KNOWN_GOOD_DOC = "world-model.md", "coverage-map.md", "
 MISSIONS = {
     "triage_correlation": "Gated alert triage and incident correlation",
     "threat_hunting": "Proactive threat hunting",
-    "detection_engineering": "Detection engineering and rule audit",
-    "exposure_sweeps": "Exposure, posture and blind-spot sweeps",
+    "detection_engineering": "Detection engineering, rule validation and noisy-rule tuning",
+    "exposure_sweeps": "SIEM engineering, parser health and exposure sweeps",
     "purple_team": "Purple-team loop on existing pentest findings",
     "response_planning": "Gated response and containment planning",
 }

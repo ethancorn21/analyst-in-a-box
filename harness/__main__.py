@@ -19,6 +19,7 @@ from .integrity import IntegrityConfigError, integrity_config
 from .mcp_server import run_stdio
 from .models import BackendError, audit_spec, make_client, resolve_spec, skeptic_spec, stage_spec
 from .policy import PolicyConfigError, evaluate as evaluate_policy, ignored_keys, leaf_values, load_policy, policy_hash
+from .query import flatten
 from .runner import DISPOSITION_LANGUAGE, as_of_for, load_alerts, read_jsonl, replay, select_split, sha256_text, strip_leaks
 from .skeptic import Skeptic, build_system as skeptic_system
 from .staged import StagedConfig, build_bench, replay_staged, triage_alert
@@ -913,6 +914,65 @@ def cmd_soc_heal(args):
     return 1 if refused or not results.get("backtest_detection", {"passed": True})["passed"] else 0
 
 
+def grade_lines(grade):
+    return [f"SOC grade: {grade['grade']} ({grade['score']:.0f} of 100), {grade['measured']} of {len(grade['pillars'])} pillars measured",
+            *(f"  {item['grade'] or '-'} {item['title']}: {item['note']}" for item in grade["pillars"])]
+
+
+def validation_lines(found):
+    marks = {True: "pass", False: "FAIL", None: "not run"}
+    return [f"{found['rule_id']}: {'passed' if found['passed'] else 'FAILED'}, grade {found['grade']}", *(f"  {marks[item['passed']]:<8}{name}: {item['detail']}" for name, item in found["checks"].items()),
+            *(f"  fix: {advice}" for advice in found["recommendations"])]
+
+
+def tuning_lines(found):
+    lines = [f"{found['rule_id']}: {found['status']}, {found['fp_hits']} false positive(s) and {found['tp_hits']} known attack hit(s) before"]
+    for number, item in enumerate(found["suggestions"], 1):
+        change = f"exclude {item['exclusion']}" if item["exclusion"] else f"count per {', '.join(item['group_by'])}, fire at {item['threshold']}"
+        lines += [f"  {number}. {change}", f"     noise -{item['noise_reduction_pct']:.0f}% ({item['before_fp_hits']} to {item['after_fp_hits']}), "
+                  f"attacks kept: {'not measured' if item['tp_preserved'] is None else format(item['tp_preserved'], '.0f') + '%'}, evasion safety: {item['evasion_safety']['level']}",
+                  f"     query: {item['tuned_query']}", f"     heal plan: {'ready to submit' if item['heal_plan'] else item['heal_plan_withheld']}"]
+    return lines + ([f"  {found['reason']}"] if found["reason"] else [])
+
+
+def rule_case(path):
+    found = read_object(path)
+    return found if isinstance(found.get("rule"), (dict, str)) else {"rule": found}
+
+
+def cmd_soc_engineer(args):
+    given = {name: read_items(path, name) if path else None for name, path in (
+        ("rules", args.rules), ("sources", args.sources), ("events", args.events), ("alerts", args.alerts), ("decisions", args.decisions), ("fp_rows", args.fp_rows), ("tp_rows", args.tp_rows),
+        ("benign_rows", args.benign_rows))}
+    if not (args.rules or args.validate_rule or args.tune_rule or args.siem_health):
+        raise UsageError("choose at least one of --rules, --validate-rule, --tune-rule or --siem-health")
+    results, lines, documents = {}, [], []
+    with soc_box(args.state_dir or SOC_DIR, box_contract(args.contract, args.state_dir)[1]) as box:
+        def run(name, **arguments):
+            results[name] = OPERATIONS[name].call(box, {key: value for key, value in arguments.items() if value is not None})
+            return results[name]
+        if args.siem_health:
+            found = run("audit_siem_health", sources=given["sources"], events=given["events"], rules=given["rules"], as_of=args.as_of)
+            lines += [found["markdown"].rstrip(), ""]
+            documents.append(found["saved_in"])
+        if args.rules:
+            active = [item["name"] for item in given["sources"] if item.get("name") and item.get("enabled") is not False] if given["sources"] else None
+            found = run("audit_rules", rules=given["rules"], alerts=given["alerts"], decisions=given["decisions"], events=given["events"], active_sources=active)
+            lines += [found["markdown"].rstrip(), ""]
+            documents.append(found["saved_in"])
+        if args.validate_rule:
+            seen = sorted({field for row in given["events"] or () for field in flatten(row)}) or None
+            lines += validation_lines(run("validate_rule", **{"schema_fields": seen, "attack_rows": given["tp_rows"], "benign_rows": given["benign_rows"], **rule_case(args.validate_rule)})) + [""]
+        if args.tune_rule:
+            rows = {name: given[name] for name in ("fp_rows", "tp_rows", "benign_rows") if given[name] is not None}
+            lines += tuning_lines(run("suggest_rule_tuning", **{**rows, **rule_case(args.tune_rule)})) + [""]
+        if documents:
+            lines += [*grade_lines(box.soc_grade()), "", f"Written to {', '.join(documents)}"]
+    print_result(args, results, lines)
+    failed = results.get("validate_rule", {"passed": True})["passed"] is False or results.get("suggest_rule_tuning", {"suggestions": True})["suggestions"] == []
+    return 1 if failed else 0
+
+
 def cmd_validate(args):
     problems, notes = [], []
     raw = read_jsonl(args.alerts)
@@ -1232,7 +1292,7 @@ def build_parser():
     p.add_argument("--public-url", help="the URL clients use, for the OpenAPI servers entry, when behind a proxy or tunnel")
     p.set_defaults(func=cmd_serve)
 
-    actions = sub.add_parser("soc", help="run the proactive SOC jobs: discover, correlate, hunts, purple, heal").add_subparsers(dest="soc_action", required=True)
+    actions = sub.add_parser("soc", help="run the proactive SOC jobs: discover, correlate, hunts, purple, heal, engineer").add_subparsers(dest="soc_action", required=True)
 
     def soc_action(name, func, help_text, state_help):
         p = actions.add_parser(name, help=help_text)
@@ -1269,6 +1329,21 @@ def build_parser():
     p.add_argument("--plan", help="JSON object with kind, target, rationale, action_payload, evidence_refs and rollback; with --backtest it uses that result as its proof")
     p.add_argument("--verify", help="JSON object with heal_id and post_check (before_state, after_state, retest_passed, approved_by, rolled_back)")
     p.add_argument("--summary", action="store_true", help="print the healing report (default when no file is given)")
+
+    p = soc_action("engineer", cmd_soc_engineer, "grade detection rules, validate or tune one rule, and check the SIEM pipeline; exit 1 when a rule fails validation or no safe tuning exists", writes)
+    p.add_argument("--rules", help="JSON or JSONL detection rules to grade; with --siem-health, also the rules a broken field would affect")
+    p.add_argument("--validate-rule", help='JSON rule, or {"rule": {...}, "attack_rows": [...], "benign_rows": [...]}, for the five checks')
+    p.add_argument("--tune-rule", help="JSON rule to make quieter without losing a known attack; needs --fp-rows")
+    p.add_argument("--fp-rows", help="JSON or JSONL raw events behind the false positives")
+    p.add_argument("--tp-rows", help="JSON or JSONL raw events of known attacks: every one must still match")
+    p.add_argument("--benign-rows", help="JSON or JSONL raw events from ordinary days, to measure the false-positive rate")
+    p.add_argument("--siem-health", action="store_true", help="check the log pipeline; needs --sources, --events or both")
+    p.add_argument("--sources", help="JSON or JSONL log sources: name, enabled, last_event, daily_events, baseline_daily_events, expected")
+    p.add_argument("--events", help="JSON or JSONL raw sample events")
+    p.add_argument("--alerts", help="JSON or JSONL alerts, to measure how noisy each rule is")
+    p.add_argument("--decisions", help="Decision JSON lines from triage, such as decisions.jsonl")
+    p.add_argument("--contract", help="default config/adapter_contract.md, then .soc-box/adapter-contract.md, when one exists")
+    p.add_argument("--as-of", help="the time to judge silent and late logs from, ISO-8601 UTC (default now)")
 
     p = sub.add_parser("watch", help="poll for new alerts around the clock, triage each once, and run due delayed audits")
     source = p.add_mutually_exclusive_group(required=True)

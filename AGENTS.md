@@ -5,7 +5,7 @@
 | Your task | Do this |
 |---|---|
 | Act as the SOC now: discover, triage, hunt, tune, plan, with the tools you already have | read [`SKILL.md`](SKILL.md) and follow it; you do not need the rest of this file |
-| Let software do the discovery, permission audit, hunts, purple-team scoring and gated self-healing | [SOC operations](#soc-operations) below |
+| Let software do the discovery, permission audit, rule and SIEM health audits, hunts, purple-team scoring and gated self-healing | [SOC operations](#soc-operations) below |
 | Let software check your closes, or serve other agents | [Instant gated triage](#instant-gated-triage) below |
 | Set up unattended triage for an organization | both phases below, in order |
 
@@ -53,6 +53,15 @@ flowchart LR
     C --> S["start_case to submit_verdict"]
     H -->|"a hit"| S
     S -->|escalate_tp| X["draft_response_plan: a person approves"]
+    LS["Log sources, raw events"] --> SH["audit_siem_health"]
+    RC["Rule catalog, alerts"] --> AR["audit_rules"]
+    SH -->|"rules it breaks"| AR
+    AR -->|noisy| TU["suggest_rule_tuning"]
+    AR -->|broken| VA["validate_rule"]
+    R --> VA
+    VA --> B
+    TU --> L
+    SH -->|"logging fix"| L
     R --> B["backtest_detection"]
     B --> L["plan_heal: safety gates and autonomy tier"]
     S -->|"reversible containment"| L
@@ -73,6 +82,10 @@ flowchart LR
 | `plan_heal` | `POST /v1/soc/heal/plan` | `python3 -m harness soc heal --plan <file>` (with `--backtest`, it uses that proof) |
 | `verify_heal` | `POST /v1/soc/heal/verify` | `python3 -m harness soc heal --verify <file>` |
 | `heal_summary` | `GET /v1/soc/heal/summary` | `python3 -m harness soc heal --summary` |
+| `audit_rules` | `POST /v1/soc/rules/engineer`, `"mode": "audit"` | `python3 -m harness soc engineer --rules <file> --alerts <file> --events <file>` |
+| `validate_rule` | `POST /v1/soc/rules/engineer`, `"mode": "validate"` | `python3 -m harness soc engineer --validate-rule <file>` |
+| `suggest_rule_tuning` | `POST /v1/soc/rules/engineer`, `"mode": "tune"` | `python3 -m harness soc engineer --tune-rule <file> --fp-rows <file> --tp-rows <file>` |
+| `audit_siem_health` | `POST /v1/soc/siem/health` | `python3 -m harness soc engineer --siem-health --sources <file> --events <file>` |
 
 - **Pass full tool definitions** (name, description, annotations) to `soc_discover`. The box cannot see your other tools. Send environment variable **names** only; the box drops anything after `=`.
 - **Connected means a tool is attached for it**, or the operator said so. A variable or a signal only shows that a platform exists.
@@ -81,8 +94,12 @@ flowchart LR
 - **The box itself never acts.** Rules stay drafts, every response plan has `approval_required: true`, and `ready_to_apply` is a permission for you, not something the box runs.
 - **Heals follow one path**: backtest or dry run, `plan_heal`, apply, retest, `verify_heal`. Act only on `ready_to_apply`, or on `pending_approval` after a named person approved. Tier 1 allows `detection_deploy`, `telemetry_enable` and `permission_tighten`; tier 2 adds `micro_contain`. A proof this box did not produce, a rule over 2% noise or tested on fewer than 50 benign rows (or groups, for a rule with `group_by`), a payload that mentions deletion, a translated `native_query` or a crown-jewel target always waits for a person.
 - **On `rollback_required`, undo it at once** with the steps in the record, then call `verify_heal` with `rolled_back: true`. `soc heal` exits 0 only when you may go on: 1 when a backtest fails, a plan is blocked or waits for a person, or a rollback is due, and 2 on bad input.
+- **Fix the logs before the rules.** Run `audit_siem_health` first: a renamed field or a silent source makes a good rule look broken or quiet. Pass the rules too, so that each finding names the ones it breaks. Each source takes `name`, `enabled`, `expected`, `last_event`, `daily_events` and `baseline_daily_events`; other keys are listed as ignored, and a source with no evidence is "not measured", never an A.
+- **Give `audit_rules` real exports**: each rule with `rule_id`, `query`, `exclude`, `dialect`, `source`, `group_by`, `distinct_field` and `threshold`, alerts with their `rule_id`, and decisions with `alert_id` and `action`. Leave `dialect` empty only for the replay query language. Rules in SPL, KQL and other native languages are read for fields and exclusions but not run.
+- **Tuning needs raw events, not alerts.** `suggest_rule_tuning` drops every exclusion that matches one row of `tp_rows`, so pass every known attack. Without `tp_rows` there is no plan to submit. Pass `heal_plan` to `plan_heal` as it is. A refusal means that the rule needs a rewrite: never loosen it by hand instead. A plan that raises a threshold always waits for a person.
+- `soc engineer` exits 1 when a rule fails validation or has no safe tuning, 2 on bad input, and 0 otherwise. A poor grade is a result, not an error.
 - **Two sample files.** `backtest.json`: `{"rule_query": "event.action=inbox_rule_created", "attack_rows": [...], "benign_rows": [...]}`, and for a rule that counts per entity also `"group_by": "user.name", "distinct_field": "service.name", "threshold": 4`. `plan.json`: `{"kind": "detection_deploy", "target": "<rule name>", "rationale": "<finding it closes>"}`.
-- With `--state-dir`, the box keeps `world-model.json`, `hunts.jsonl`, `detections.jsonl`, `response_plans.jsonl`, `purple.jsonl`, `backtests.jsonl` and `healing-log.jsonl`, and writes `world-model.md`, `coverage-map.md`, `known-good.md`, `purple-team.md` and `healing-report.md` for other agents to read. They describe your weak spots: keep them private.
+- With `--state-dir`, the box keeps `world-model.json`, `hunts.jsonl`, `detections.jsonl`, `response_plans.jsonl`, `purple.jsonl`, `backtests.jsonl`, `healing-log.jsonl` and `engineering.json`, and writes `world-model.md`, `coverage-map.md`, `known-good.md`, `purple-team.md`, `healing-report.md`, `detection-health.md`, `siem-health.md` and `soc-grade.md` for other agents to read. They describe your weak spots: keep them private.
 
 # Unattended triage in two phases
 

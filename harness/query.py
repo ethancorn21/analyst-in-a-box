@@ -23,6 +23,7 @@ FILTER = re.compile(
     re.X | re.S,
 )
 STAGE = re.compile(r"^(?P<name>\w+)\s*\((?P<args>.*)\)$", re.S)
+NEGATED = re.compile(r"(?i)^not\s*\((?P<inside>.*)\)$", re.S)
 
 
 def flatten(event, prefix=""):
@@ -136,7 +137,22 @@ def reject_unsupported(terms):
             raise QueryError("parentheses are not supported: filters are ANDed. For several values of one field use in(field, values=[a, b])")
 
 
+def negated_terms(term):
+    match = NEGATED.match(term.strip())
+    if not match:
+        return None
+    terms = [inner for inner in split_outside(match.group("inside"), " ") if inner]
+    if not terms:
+        raise QueryError("not() needs at least one filter inside the parentheses")
+    reject_unsupported(terms)
+    return terms
+
+
 def compile_filter(term):
+    negated = negated_terms(term)
+    if negated is not None:
+        excluded = [compile_filter(inner) for inner in negated]
+        return lambda row: not all(matches(row) for matches in excluded)
     match = FILTER.match(term.strip())
     if not match:
         raise QueryError(f"cannot read filter {term!r}")
@@ -181,7 +197,7 @@ def run_stage(rows, stage, timestamp_field):
         keep = [compile_filter(t) for t in terms]
         return [r for r in rows if all(f(r) for f in keep)], False
     name, args = match.group("name").lower(), match.group("args")
-    if name in ("in",):
+    if name in ("in", "not"):
         keep = compile_filter(stage)
         return [r for r in rows if keep(r)], False
     if name == "groupby":

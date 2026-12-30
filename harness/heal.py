@@ -43,10 +43,11 @@ SCOPE_NAME = r"[\w*-]+(?:[:.][\w*-]+)+"
 SCOPE_REMOVAL = re.compile(rf"(?i)(?:remove|revoke|strip|detach)[ _]+(?:(?:the|scopes?|permissions?|roles?) +)*{SCOPE_NAME}(?:(?: *, *| +and +){SCOPE_NAME})*(?: from [\w .-]+)?")
 NEW_ACCESS_KEYS = ("new_scope", "new_scopes", "new_role", "new_policy", "replacement", "replace_with", "to", "grant", "add")
 RULE_KEYS = ("rule_query", "query", "rule")
+TUNE_THRESHOLD = "tune_threshold"
 UNGROUPED = {"group_by": None, "distinct_field": None, "threshold": 1}
 ROWS, GROUPS = "rows", "groups"
-SAMPLE_STAGES = {"groupby", "select", "table", "sort", "in"}
-WHOLE_ROW_STAGES = {"sort", "in"}
+SAMPLE_STAGES = {"groupby", "select", "table", "sort", "in", "not"}
+WHOLE_ROW_STAGES = {"sort", "in", "not"}
 NOT_CONCRETE = re.compile(r"(?i)\W*(none|n/?a|null|unknown|tbd|todo|not (?:needed|applicable|possible))?\W*")
 IRREVERSIBLE = re.compile(r"(?i)\birreversible\b|\b(?:not|never) (?:be )?reversible\b|\b(?:cannot|can't|can not) be (?:undone|reversed|rolled back)\b|\bno rollback\b")
 DEFAULT_ROLLBACK = {
@@ -398,6 +399,8 @@ def proof_holds(payload, backtest):
         holds.append(f"The rule is noisier than {MAX_FP_RATE:.0%}: a person must accept that.")
     if backtest["benign_total"] < MIN_BENIGN_ROWS:
         holds.append(f"Only {backtest['benign_total']} benign {unit_of(backtest)[:-1]}(s) were tested: at least {MIN_BENIGN_ROWS} are needed to show a {MAX_FP_RATE:.0%} rate.")
+    if payload.get("action") == TUNE_THRESHOLD:
+        holds.append("A higher threshold hides a slow attack: a person must accept that.")
     if payload.get("native_query"):
         holds.append("native_query is a translation that this backtest did not run.")
     return holds

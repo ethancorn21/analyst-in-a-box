@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 
 from . import __version__
-from .box_session import ALERT, OPERATIONS, OWN_TOOLS, PROPOSAL, UNTRUSTED, BoxError, gate_payload
+from .box_session import ALERT, ENGINEER_RULES, OPERATIONS, OWN_TOOLS, PROPOSAL, UNTRUSTED, BoxError, gate_payload
 
 MAX_BODY_BYTES = 32 * 1024 * 1024
 SOCKET_TIMEOUT = 60
@@ -33,9 +33,9 @@ class HttpError(Exception):
 
 
 class Route:
-    def __init__(self, method, path, name, summary, run, schema=None, media=JSON_TYPE, public=False, listed=True):
+    def __init__(self, method, path, name, summary, run, schema=None, media=JSON_TYPE, public=False, in_openapi=True):
         self.method, self.path, self.name, self.summary, self.run = method, path, name, summary, run
-        self.schema, self.media, self.public, self.listed = schema, media, public, listed
+        self.schema, self.media, self.public, self.in_openapi = schema, media, public, in_openapi
         self.pattern = re.compile(re.sub(r"\{(\w+)\}", r"(?P<\1>[^/]+)", path))
 
 
@@ -64,10 +64,12 @@ DRAFT_BODY = {**OPERATIONS["configure_contract"].schema, "properties": {
 GATE_BODY = {"type": "object", "properties": GATE_FIELDS, "required": ["alert", "queries", "proposal"], "additionalProperties": False}
 ROUTES = (
     Route("GET", "/", "getHome", "The operating procedure for an AI agent (SKILL.md).", lambda server, body, path: server.box.instructions(), media=MARKDOWN, public=True,
-          listed=False),
-    Route("GET", "/SKILL.md", "getSkill", "The operating procedure for an AI agent.", lambda server, body, path: server.box.instructions(), media=MARKDOWN, public=True),
-    Route("GET", "/openapi.json", "getOpenapi", "This API as an OpenAPI 3.1 document.", lambda server, body, path: openapi(server, path["base"]), public=True, listed=False),
-    Route("GET", "/v1/health", "getHealth", "Liveness check.", lambda server, body, path: {"ok": True, "name": "analyst-in-a-box", "version": __version__}, public=True),
+          in_openapi=False),
+    Route("GET", "/SKILL.md", "getSkill", "The operating procedure for an AI agent.", lambda server, body, path: server.box.instructions(), media=MARKDOWN, public=True,
+          in_openapi=False),
+    Route("GET", "/openapi.json", "getOpenapi", "This API as an OpenAPI 3.1 document.", lambda server, body, path: openapi(server, path["base"]), public=True, in_openapi=False),
+    Route("GET", "/v1/health", "getHealth", "Liveness check.", lambda server, body, path: {"ok": True, "name": "analyst-in-a-box", "version": __version__}, public=True,
+          in_openapi=False),
     Route("GET", "/v1/status", "getStatus", OPERATIONS["box_status"].summary, operation("box_status")),
     Route("GET", "/v1/contract", "getContract", "Read the adapter contract.", lambda server, body, path: server.box.get_contract()),
     Route("PUT", "/v1/contract", "setContract", "Replace the adapter contract.", lambda server, body, path: server.box.set_contract(body.get("contract")), CONTRACT_BODY),
@@ -82,6 +84,7 @@ ROUTES = (
     Route("POST", "/v1/cases/{alert_id}/gates", "evaluateGates", OPERATIONS["evaluate_gates"].summary, operation("evaluate_gates"), schema_of("evaluate_gates", "alert_id")),
     Route("POST", "/v1/cases/{alert_id}/verdict", "submitVerdict", OPERATIONS["submit_verdict"].summary, operation("submit_verdict"), schema_of("submit_verdict", "alert_id")),
     Route("POST", "/v1/gate", "gateOnce", "Test one decision against the close gates in a single call. Nothing is stored. Obey the returned action.", stateless_gate, GATE_BODY),
+    Route("POST", "/v1/soc/rules/engineer", "engineerRules", ENGINEER_RULES.summary, lambda server, body, path: ENGINEER_RULES.call(server.box, body), ENGINEER_RULES.schema),
     Route("POST", "/v1/triage", "triageAlert", OPERATIONS["auto_triage"].summary, operation("auto_triage"), schema_of("auto_triage")),
     *(Route(method, path, route_name, OPERATIONS[name].summary, operation(name), None if method == "GET" else schema_of(name)) for method, path, route_name, name in (
         ("POST", "/v1/soc/discover", "socDiscover", "soc_discover"), ("POST", "/v1/soc/permissions/audit", "auditPermissions", "audit_permissions"),
@@ -91,7 +94,8 @@ ROUTES = (
         ("GET", "/v1/soc/purple/summary", "getPurpleSummary", "purple_summary"), ("POST", "/v1/soc/detections", "draftDetection", "draft_detection"),
         ("POST", "/v1/soc/response-plans", "draftResponsePlan", "draft_response_plan"),
         ("POST", "/v1/soc/heal/backtest", "backtestDetection", "backtest_detection"), ("POST", "/v1/soc/heal/plan", "planHeal", "plan_heal"),
-        ("POST", "/v1/soc/heal/verify", "verifyHeal", "verify_heal"), ("GET", "/v1/soc/heal/summary", "getHealSummary", "heal_summary"))),
+        ("POST", "/v1/soc/heal/verify", "verifyHeal", "verify_heal"), ("GET", "/v1/soc/heal/summary", "getHealSummary", "heal_summary"),
+        ("POST", "/v1/soc/siem/health", "auditSiemHealth", "audit_siem_health"))),
 )
 OWN_TOOLS.update((route.name, route.summary) for route in ROUTES)
 ERROR_SCHEMA = {"type": "object", "properties": {"error": {"type": "string"}}, "required": ["error"]}
@@ -114,13 +118,13 @@ def described(route, secured):
 
 def openapi(server, base):
     paths = {}
-    for route in (route for route in ROUTES if route.listed):
+    for route in (route for route in ROUTES if route.in_openapi):
         paths.setdefault(route.path, {})[route.method.lower()] = described(route, bool(server.token))
     components = {"schemas": {"Error": ERROR_SCHEMA}}
     if server.token:
         components["securitySchemes"] = {"bearer": {"type": "http", "scheme": "bearer"}}
     return {"openapi": "3.1.0", "info": {"title": "Analyst in a Box", "version": __version__, "description": (
-        "A defensive SOC for any AI agent: discovery and permission audit (socDiscover first), incident correlation, hunts, detections, purple-team checks, response drafts and gated self-healing, "
+        "A defensive SOC for any AI agent: discovery and permission audit (socDiscover first), incident correlation, hunts, rule audits and tuning, SIEM pipeline health, purple-team checks, response drafts and gated self-healing, "
         "with software-enforced close gates. Per alert: startCase, then querySiem or recordEvidence, evaluateGates, submitVerdict. "
         "To fix a gap: backtestDetection for a rule, planHeal, apply only what is ready_to_apply, verifyHeal. "
         f"Act only on the returned action or status. {UNTRUSTED}")}, "servers": [{"url": base}], "paths": paths, "components": components}

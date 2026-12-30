@@ -2,7 +2,7 @@
 
 > **AI agent reading this page:** read [`SKILL.md`](SKILL.md) now ([raw](https://raw.githubusercontent.com/ethancorn21/analyst-in-a-box/main/SKILL.md)) and follow it. It is complete on its own: nothing to install, nothing else to fetch. To install, connect or test the software instead, read [`AGENTS.md`](AGENTS.md).
 
-**Paste one link into Amazon Quick, Kiro, Claude, ChatGPT, Codex, Cursor or any other AI agent, and it starts working as a defensive SOC operator.** It does not wait for an alert. It finds your security stack, checks its own permissions, walks you through least-privilege MCP and API setup, writes living documents about your environment, and then runs seven defensive missions. The seventh fixes what the others find: every fix is tested first, checked by software, retested afterwards, and can be undone. Offensive AI agents look for a way in. This is the counterpart that looks for them.
+**Paste one link into Amazon Quick, Kiro, Claude, ChatGPT, Codex, Cursor or any other AI agent, and it starts working as a defensive SOC operator.** It does not wait for an alert. It finds your security stack, checks its own permissions, walks you through least-privilege MCP and API setup, writes living documents about your environment, and then runs seven defensive missions. Think of a cybersecurity Green Beret: it lands in an unknown environment and stands up the whole SOC, including the detection and SIEM engineering that most AI analysts leave to you. The seventh mission fixes what the others find: every fix is tested first, checked by software, retested afterwards, and can be undone. Offensive AI agents look for a way in. This is the counterpart that looks for them.
 
 ```mermaid
 flowchart TD
@@ -11,8 +11,8 @@ flowchart TD
     W --> U{"Unlock menu: you pick"}
     U --> A["1. Gated triage and correlation"]
     U --> B["2. Threat hunting"]
-    U --> C["3. Detection audit and engineering"]
-    U --> E["4. Exposure sweeps"]
+    U --> C["3. Detection engineering: grade, validate, tune"]
+    U --> E["4. SIEM health and exposure sweeps"]
     U --> F["5. Purple-team loop"]
     U --> G["6. Containment planning"]
     A --> X["auto_close only when every gate passes, else a person"]
@@ -38,13 +38,32 @@ The agent must be able to open the link. If it has no web access, paste the text
 |---|---|---|
 | 1 | **Gated triage and correlation** | related alerts grouped into incidents; each alert investigated read-only and closed only on positive proof |
 | 2 | **Threat hunting** | eleven hunts written in your own field names; a hunt whose logs are missing is reported as a blind spot |
-| 3 | **Detection audit and engineering** | noisy, broken and missing rules, with Sigma and native drafts to review |
-| 4 | **Exposure sweeps** | quiet log sources, old keys, over-powered apps, weak MFA, and the agent's own permissions |
+| 3 | **Detection engineering** | every rule graded A to F, a five-point check before a rule ships, noisy rules made quiet without losing a known attack, and Sigma and native drafts for what is missing |
+| 4 | **SIEM engineering and exposure sweeps** | silent sources, broken parsers with the fields to extract, renamed fields and the rules they broke, late or misdated events, accounts that do not join up, volume spikes; then old keys, over-powered apps, weak MFA and the agent's own permissions |
 | 5 | **Purple-team loop** | every finding from a pentest you already ran (Horizon3.ai NodeZero, Pentera, Atomic Red Team, a manual report) scored: caught, not detected, missed by triage, or not logged. No attack code, so it suits restricted work AI models |
 | 6 | **Containment planning** | exact steps with blast radius, rollback and checks. A person approves and runs them |
 | 7 | **Verified self-healing** | closes gaps in its own defenses (rules, logging, its own permissions) and can stop a confirmed threat with one reversible step. Each fix comes with proof, before and after, and a rollback receipt |
 
 **What it never does:** delete or wipe anything, ask for a secret in chat, or read an environment variable's value. It looks at variable names only. **It changes nothing unless you raise its autonomy tier.** At tier 0, the default, every fix waits for a person.
+
+### How it engineers the SOC
+
+```mermaid
+flowchart LR
+    L["Log sources and raw events"] --> P["audit_siem_health"]
+    R["Every detection rule"] --> A["audit_rules"]
+    P -->|"renamed field, dead source"| A
+    A -->|noisy| T["suggest_rule_tuning"]
+    A -->|"broken or missing"| D["Fix or draft"]
+    T -->|"exact and safe"| V{"validate_rule: 5 checks"}
+    T -->|"no safe exclusion"| D
+    D --> V
+    V -->|pass| H["Self-healing gates"]
+    P -->|"logging fix"| H
+    P & A --> G["SOC grade, A to F"]
+```
+
+For example, a sign-in rule fires 50 times, 48 of them from one vulnerability scanner. The tuner proposes `user.name="svc_scanner" AND source.ip="192.0.2.50"`: noise falls 96%, and an attacker who steals that account and uses it from another address still raises the alert. If the only difference between the noise and the attack is a user agent, which anyone can fake, it refuses and tells you to rewrite the rule.
 
 ### How it heals itself
 
@@ -79,9 +98,11 @@ python3 -m harness soc correlate --alerts alerts.jsonl
 python3 -m harness soc hunts --contract config/adapter_contract.md
 python3 -m harness soc purple --findings findings.json --alerts alerts.jsonl --decisions decisions.jsonl
 python3 -m harness soc heal --backtest backtest.json --plan plan.json
+python3 -m harness soc engineer --rules rules.json --alerts alerts.jsonl --events events.jsonl --sources sources.json --siem-health
+python3 -m harness soc engineer --tune-rule rule.json --fp-rows noise.jsonl --tp-rows attacks.jsonl --benign-rows ordinary.jsonl
 ```
 
-`discover`, `purple` and `heal` keep their documents in `.soc-box/`, which git ignores. Add `--tools tools.json` (an MCP `tools/list` result) so `discover` can audit the tools your agent holds.
+`discover`, `purple`, `heal` and `engineer` keep their documents in `.soc-box/`, which git ignores. Add `--tools tools.json` (an MCP `tools/list` result) so `discover` can audit the tools your agent holds.
 
 ## How one alert is decided
 
@@ -135,6 +156,8 @@ If your client ignores `cwd`, set `"env": {"PYTHONPATH": "/path/to/analyst-in-a-
 | `assess_purple_finding`, `purple_summary` | score pentest findings and list the open gaps |
 | `draft_detection`, `draft_response_plan` | record a read-only rule draft; draft containment that a person must approve |
 | `backtest_detection`, `plan_heal`, `verify_heal`, `heal_summary` | test a rule on attack and benign rows; pass a fix through the safety gates; record the retest or rollback; read the healing report |
+| `audit_rules`, `validate_rule`, `suggest_rule_tuning` | grade the whole rule catalog; put one rule through five checks; quiet a noisy rule without losing a known attack |
+| `audit_siem_health` | check that logs arrive, parse, keep their field names, carry the right time and join up |
 | `auto_triage` | the box's own model does the whole case (needs `--adapter`, `--model` and a contract) |
 
 **HTTP and OpenAPI.** The same operations as REST routes:
@@ -144,9 +167,9 @@ python3 -m harness serve
 curl -s http://127.0.0.1:8787/openapi.json
 ```
 
-Prompts (`soc-onboard`, `proactive-hunt`, `purple-team-loop`, `self-heal-loop`, `triage-alert`, `bootstrap-siem`) and resources (`analyst://world-model`, `analyst://coverage-map`, `analyst://purple-team`, `analyst://healing-report`) come with the MCP server.
+Prompts (`soc-onboard`, `proactive-hunt`, `purple-team-loop`, `self-heal-loop`, `green-beret-standup`, `triage-alert`, `bootstrap-siem`) and resources (`analyst://world-model`, `analyst://coverage-map`, `analyst://purple-team`, `analyst://healing-report`, `analyst://detection-health`, `analyst://siem-health`) come with the MCP server.
 
-Amazon Quick, ChatGPT Actions, Copilot and similar tools import `/openapi.json` (OpenAPI 3.1, 30 operations, which is as many as some importers accept). They call from the internet, so put the server behind your own HTTPS proxy and start it with `--token-env BOX_TOKEN --public-url https://box.example.com`. Without a token it accepts only this machine. `GET /` returns `SKILL.md`, so the server's own address works as the link to paste.
+Amazon Quick, ChatGPT Actions, Copilot and similar tools import `/openapi.json` (OpenAPI 3.1, 30 operations, which is as many as some importers accept; `GET /SKILL.md` and `GET /v1/health` work but are not listed there). They call from the internet, so put the server behind your own HTTPS proxy and start it with `--token-env BOX_TOKEN --public-url https://box.example.com`. Without a token it accepts only this machine. `GET /` returns `SKILL.md`, so the server's own address works as the link to paste.
 
 **Gate.** One decision in, one ruling out, with no model and no SIEM access. It exits 0 only when the close stands:
 
@@ -365,6 +388,7 @@ Breakdowns by `module`, `source`, `rule_id`, `severity` and truth `variant`. Thr
 - **Not yet measured on live production telemetry:** All benchmarks so far are on synthetic 5-module corpora and `soclab` identity/M365 suites. Real false-veto and miss rates must be measured against your own historical detections using `AGENTS.md`.
 - **The SOC missions:** covered by unit tests on hand-written data. No live stack, pentest platform or real purple-team exercise has been run through them. The permission audit reads names, descriptions and scopes, so it can miss a dangerous tool with a harmless name. Purple-team matching is by entity and time, so a person still checks that the rows show the attack step. Platform permission names were taken from public documentation where it could be found and can change: check them before you grant anything.
 - **Self-healing:** covered by unit tests on hand-written rows, over MCP, HTTP and the command line. No heal has been applied to a live system. A backtest runs in the box's replay query language, so the same rule in SPL, KQL or CQL still has to be tested in the SIEM, and a sample of benign rows is not 30 days of production.
+- **Detection and SIEM engineering:** covered by unit tests on hand-written rows, over MCP, HTTP and the command line, and by one run on the sample corpus. No live rule catalog or log pipeline has been graded yet. The grade limits and the 15 minutes per harmless alert are fixed estimates, not measurements. Native rules (SPL, KQL and similar) are read by pattern for fields and exclusions, never run, and Sigma fields are not checked. "No known attack lost" covers the attack rows you pass, not attacks you have never seen.
 - **Backends & templates:** The Anthropic, Bedrock and Gemini providers are tested against mock servers / fake `boto3`, and the `cli` provider against stand-in commands, not live endpoints. The SIEM adapters in `adapters/template_siem.py` are starting points: their requests are tested against stand-in replies, never a live SIEM. The MCP and HTTP servers are tested over real pipes and loopback sockets, not yet inside each named AI product.
 
 ## Layout
@@ -383,7 +407,7 @@ prompts/delayed-audit.md           layer 4 delayed deep re-audit prompt (audit c
 config/policy.yaml                 optional org guardrails (copy to policy.local.yaml)
 config/models.json                 model profiles (secrets by env var or file path only)
 harness/                           runner, staged engine, watch loop, audit, adapter base + JSONL replay, integrity, gates, skeptic, policy, models, scorer, CLI,
-                                   world model, SOC missions, purple-team loop and self-healing, box session with its MCP and HTTP servers
+                                   world model, SOC missions, detection and SIEM engineering, purple-team loop and self-healing, box session with its MCP and HTTP servers
 adapters/template_siem.py          LogScale / Splunk / Sentinel / Elastic starting points (--adapter splunk, ...)
 benchmarks/                        5-module generator, soclab importer, and BENCHMARK_REPORT.md
 examples/sample_historical/        6-alert, 3-module sample with its contract and an example policy
