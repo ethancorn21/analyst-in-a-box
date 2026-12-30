@@ -13,6 +13,12 @@
 
 You search with your own SIEM tools, and the box checks the evidence before a close stands. No SIEM adapter, no model setup, nothing to install beyond Python 3.10+.
 
+```bash
+uvx --from git+https://github.com/ethancorn21/analyst-in-a-box analyst-in-a-box doctor
+```
+
+`doctor` proves that the box works on this machine: no network calls of its own, nothing written, exit 0 only when every check passes. Without `uv`, run `pip install git+https://github.com/ethancorn21/analyst-in-a-box` and then `analyst-in-a-box doctor`; from a clone, `python3 -m harness doctor`. All three are the same program, so replace `python3 -m harness` below with the form you use. An installed copy reads `config/adapter_contract.md`, `config/policy.local.yaml` and `config/models.local.json` from the folder you run it in.
+
 ```mermaid
 flowchart LR
     A["You: any AI agent"] -->|"your own read-only tools"| S[("SIEM")]
@@ -25,7 +31,7 @@ flowchart LR
 
 | You have | Run | Then |
 |---|---|---|
-| A shell | `python3 -m harness gate --contract <contract.md> < case.json` | obey `action`; exit 0 only for `auto_close`. `case.json` is shown in `SKILL.md`, section D |
+| A shell | `python3 -m harness gate --contract <contract.md> < case.json` | obey `action`; exit 0 only for `auto_close`. A runnable `case.json` is in [`docs/references/examples.md`](docs/references/examples.md#gate-input-casejson) |
 | An MCP client | `python3 -m harness mcp` | `start_case`, `record_evidence` for each search, `evaluate_gates`, `submit_verdict` |
 | HTTP only | `python3 -m harness serve` | the same operations under `/v1/cases`, described at `/openapi.json`; or one `POST /v1/gate` |
 

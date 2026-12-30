@@ -216,6 +216,7 @@ def delayed_audit():
 
 TIERS = (
     ("what you run", (("__main__", "the commands", "you type"),)),
+    ("self-check", (("doctor", "checks this", "installation"),)),
     ("ways to connect", (("mcp_server", "for agents", "with MCP"), ("http_server", "for agents", "with HTTP"))),
     ("the box", (("box_session", "one case, start", "to decision"),)),
     ("SOC engineering", (("engineer", "grades rules", "and log health"),)),
@@ -229,7 +230,7 @@ TIERS = (
     ("close checks", (("verify", "runs the", "close checks"),)),
     ("each check", (("gates", "eight fixed", "close gates"), ("skeptic", "second AI", "reviewer"))),
     ("building blocks", (("adapter", "connects to", "your SIEM"), ("integrity", "did the AI", "search?"), ("policy", "applies your", "rules"),
-                         ("models", "talks to the", "AI provider"))),
+                         ("models", "talks to the", "AI provider"), ("assets", "finds the", "shipped files"))),
     ("helpers", (("clock", "times and", "cut-offs"), ("query", "searches the", "practice logs"), ("frame", "makes log text", "safe for AI"),
                  ("schema", "field names", "it looks for"), ("miniyaml", "reads settings", "files"))),
 )

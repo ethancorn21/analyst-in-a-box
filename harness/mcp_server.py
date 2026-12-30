@@ -2,7 +2,7 @@ import json
 import re
 import sys
 
-from . import __version__
+from . import __version__, assets
 from .box_session import UNTRUSTED, BoxError, operations_for
 from .frame import unframe
 
@@ -18,6 +18,8 @@ INSTRUCTIONS = ("Analyst in a Box: a proactive defensive SOC with software-enfor
                 f"Act only on the returned action or status. {UNTRUSTED}")
 RESOURCES = {
     "analyst://skill": ("SKILL.md", "The full triage procedure.", lambda box: box.instructions()),
+    "analyst://connectors": ("Connectors", "Least-privilege scopes for 16 platforms, read-only API recipes and Linux host commands.", lambda box: box.document(assets.CONNECTORS)),
+    "analyst://examples": ("Examples", "A runnable gate case, contract, Decision JSON, brief and heal receipt, with the hunt guide and rollback steps.", lambda box: box.document(assets.EXAMPLES)),
     "analyst://contract": ("Adapter contract", "What this environment logs, its field names and its own domains.", lambda box: box.contract or "(no contract is set)"),
     "analyst://world-model": ("SOC world model", "The security stack, organization facts, autonomy tier and permission posture.", lambda box: box.get_world_model()["documents"]["world-model.md"]),
     "analyst://coverage-map": ("Coverage map", "What is connected, which missions can run, and the known blind spots.", lambda box: box.get_world_model()["documents"]["coverage-map.md"]),

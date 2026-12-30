@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 1208" width="760" height="1208" role="img" aria-label="Where each job lives in the code">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 1282" width="760" height="1282" role="img" aria-label="Where each job lives in the code">
 <style>
 svg{--bg:#ffffff;--fg:#17191c;--line:#5b616b;--fill:#f3f4f6;font-family:system-ui,sans-serif}
 @media (prefers-color-scheme:dark){svg{--bg:#15171a;--fg:#e8e9eb;--line:#a0a6b0;--fill:#23262b}}
@@ -11,156 +11,165 @@ text{fill:var(--fg);font-size:12.5px}
 .note{font-size:11.5px;fill:var(--line)}
 </style>
 <defs><marker id="codebase-head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0 0L10 5L0 10z"/></marker></defs>
-<rect class="bg" width="760" height="1208"/>
-<polyline class="wire" points="14,30 14,1028" marker-end="url(#codebase-head)"/>
+<rect class="bg" width="760" height="1282"/>
+<polyline class="wire" points="14,30 14,1102" marker-end="url(#codebase-head)"/>
 <text class="note" text-anchor="start" x="24" y="14">each file only uses files below it</text>
 <text class="note" text-anchor="start" x="30" y="60">what you run</text>
 <polygon class="node" points="128.0,26.0 248.0,26.0 248.0,86.0 128.0,86.0"/>
 <text text-anchor="middle" font-weight="600" x="188" y="44.5">__main__</text>
 <text text-anchor="middle" x="188" y="60.5">the commands</text>
 <text text-anchor="middle" x="188" y="76.5">you type</text>
-<text class="note" text-anchor="start" x="30" y="134">ways to connect</text>
+<text class="note" text-anchor="start" x="30" y="134">self-check</text>
 <polygon class="node" points="128.0,100.0 248.0,100.0 248.0,160.0 128.0,160.0"/>
-<text text-anchor="middle" font-weight="600" x="188" y="118.5">mcp_server</text>
-<text text-anchor="middle" x="188" y="134.5">for agents</text>
-<text text-anchor="middle" x="188" y="150.5">with MCP</text>
-<polygon class="node" points="254.0,100.0 374.0,100.0 374.0,160.0 254.0,160.0"/>
-<text text-anchor="middle" font-weight="600" x="314" y="118.5">http_server</text>
-<text text-anchor="middle" x="314" y="134.5">for agents</text>
-<text text-anchor="middle" x="314" y="150.5">with HTTP</text>
-<text class="note" text-anchor="start" x="30" y="208">the box</text>
+<text text-anchor="middle" font-weight="600" x="188" y="118.5">doctor</text>
+<text text-anchor="middle" x="188" y="134.5">checks this</text>
+<text text-anchor="middle" x="188" y="150.5">installation</text>
+<text class="note" text-anchor="start" x="30" y="208">ways to connect</text>
 <polygon class="node" points="128.0,174.0 248.0,174.0 248.0,234.0 128.0,234.0"/>
-<text text-anchor="middle" font-weight="600" x="188" y="192.5">box_session</text>
-<text text-anchor="middle" x="188" y="208.5">one case, start</text>
-<text text-anchor="middle" x="188" y="224.5">to decision</text>
-<text class="note" text-anchor="start" x="30" y="282">SOC engineering</text>
+<text text-anchor="middle" font-weight="600" x="188" y="192.5">mcp_server</text>
+<text text-anchor="middle" x="188" y="208.5">for agents</text>
+<text text-anchor="middle" x="188" y="224.5">with MCP</text>
+<polygon class="node" points="254.0,174.0 374.0,174.0 374.0,234.0 254.0,234.0"/>
+<text text-anchor="middle" font-weight="600" x="314" y="192.5">http_server</text>
+<text text-anchor="middle" x="314" y="208.5">for agents</text>
+<text text-anchor="middle" x="314" y="224.5">with HTTP</text>
+<text class="note" text-anchor="start" x="30" y="282">the box</text>
 <polygon class="node" points="128.0,248.0 248.0,248.0 248.0,308.0 128.0,308.0"/>
-<text text-anchor="middle" font-weight="600" x="188" y="266.5">engineer</text>
-<text text-anchor="middle" x="188" y="282.5">grades rules</text>
-<text text-anchor="middle" x="188" y="298.5">and log health</text>
-<text class="note" text-anchor="start" x="30" y="356">check and heal</text>
+<text text-anchor="middle" font-weight="600" x="188" y="266.5">box_session</text>
+<text text-anchor="middle" x="188" y="282.5">one case, start</text>
+<text text-anchor="middle" x="188" y="298.5">to decision</text>
+<text class="note" text-anchor="start" x="30" y="356">SOC engineering</text>
 <polygon class="node" points="128.0,322.0 248.0,322.0 248.0,382.0 128.0,382.0"/>
-<text text-anchor="middle" font-weight="600" x="188" y="340.5">purple</text>
-<text text-anchor="middle" x="188" y="356.5">pentest findings</text>
-<text text-anchor="middle" x="188" y="372.5">against logs</text>
-<polygon class="node" points="254.0,322.0 374.0,322.0 374.0,382.0 254.0,382.0"/>
-<text text-anchor="middle" font-weight="600" x="314" y="340.5">heal</text>
-<text text-anchor="middle" x="314" y="356.5">proves a fix,</text>
-<text text-anchor="middle" x="314" y="372.5">keeps the undo</text>
-<text class="note" text-anchor="start" x="30" y="430">SOC missions</text>
+<text text-anchor="middle" font-weight="600" x="188" y="340.5">engineer</text>
+<text text-anchor="middle" x="188" y="356.5">grades rules</text>
+<text text-anchor="middle" x="188" y="372.5">and log health</text>
+<text class="note" text-anchor="start" x="30" y="430">check and heal</text>
 <polygon class="node" points="128.0,396.0 248.0,396.0 248.0,456.0 128.0,456.0"/>
-<text text-anchor="middle" font-weight="600" x="188" y="414.5">soc</text>
-<text text-anchor="middle" x="188" y="430.5">incidents, hunts,</text>
-<text text-anchor="middle" x="188" y="446.5">rules, plans</text>
-<text class="note" text-anchor="start" x="30" y="504">world model</text>
+<text text-anchor="middle" font-weight="600" x="188" y="414.5">purple</text>
+<text text-anchor="middle" x="188" y="430.5">pentest findings</text>
+<text text-anchor="middle" x="188" y="446.5">against logs</text>
+<polygon class="node" points="254.0,396.0 374.0,396.0 374.0,456.0 254.0,456.0"/>
+<text text-anchor="middle" font-weight="600" x="314" y="414.5">heal</text>
+<text text-anchor="middle" x="314" y="430.5">proves a fix,</text>
+<text text-anchor="middle" x="314" y="446.5">keeps the undo</text>
+<text class="note" text-anchor="start" x="30" y="504">SOC missions</text>
 <polygon class="node" points="128.0,470.0 248.0,470.0 248.0,530.0 128.0,530.0"/>
-<text text-anchor="middle" font-weight="600" x="188" y="488.5">world</text>
-<text text-anchor="middle" x="188" y="504.5">your tools and</text>
-<text text-anchor="middle" x="188" y="520.5">what they allow</text>
-<text class="note" text-anchor="start" x="30" y="578">ways to run</text>
-<polygon class="node" points="142.0,544.0 234.0,544.0 248.0,574 234.0,604.0 142.0,604.0 128.0,574"/>
-<text text-anchor="middle" font-weight="600" x="188" y="562.5">staged</text>
-<text text-anchor="middle" x="188" y="578.5">investigator</text>
-<text text-anchor="middle" x="188" y="594.5">and judge</text>
-<polygon class="node" points="254.0,544.0 374.0,544.0 374.0,604.0 254.0,604.0"/>
-<text text-anchor="middle" font-weight="600" x="314" y="562.5">watch</text>
-<text text-anchor="middle" x="314" y="578.5">polls around</text>
-<text text-anchor="middle" x="314" y="594.5">the clock</text>
-<polygon class="node" points="380.0,544.0 500.0,544.0 500.0,604.0 380.0,604.0"/>
-<text text-anchor="middle" font-weight="600" x="440" y="562.5">mutate</text>
-<text text-anchor="middle" x="440" y="578.5">makes new</text>
-<text text-anchor="middle" x="440" y="594.5">test alerts</text>
-<text class="note" text-anchor="start" x="30" y="652">around a run</text>
-<polygon class="node" points="128.0,618.0 248.0,618.0 248.0,678.0 128.0,678.0"/>
-<text text-anchor="middle" font-weight="600" x="188" y="636.5">dossier</text>
-<text text-anchor="middle" x="188" y="652.5">collects search</text>
-<text text-anchor="middle" x="188" y="668.5">results</text>
-<polygon class="node" points="268.0,618.0 360.0,618.0 374.0,648 360.0,678.0 268.0,678.0 254.0,648"/>
-<text text-anchor="middle" font-weight="600" x="314" y="636.5">audit</text>
-<text text-anchor="middle" x="314" y="652.5">second look at</text>
-<text text-anchor="middle" x="314" y="668.5">closed alerts</text>
+<text text-anchor="middle" font-weight="600" x="188" y="488.5">soc</text>
+<text text-anchor="middle" x="188" y="504.5">incidents, hunts,</text>
+<text text-anchor="middle" x="188" y="520.5">rules, plans</text>
+<text class="note" text-anchor="start" x="30" y="578">world model</text>
+<polygon class="node" points="128.0,544.0 248.0,544.0 248.0,604.0 128.0,604.0"/>
+<text text-anchor="middle" font-weight="600" x="188" y="562.5">world</text>
+<text text-anchor="middle" x="188" y="578.5">your tools and</text>
+<text text-anchor="middle" x="188" y="594.5">what they allow</text>
+<text class="note" text-anchor="start" x="30" y="652">ways to run</text>
+<polygon class="node" points="142.0,618.0 234.0,618.0 248.0,648 234.0,678.0 142.0,678.0 128.0,648"/>
+<text text-anchor="middle" font-weight="600" x="188" y="636.5">staged</text>
+<text text-anchor="middle" x="188" y="652.5">investigator</text>
+<text text-anchor="middle" x="188" y="668.5">and judge</text>
+<polygon class="node" points="254.0,618.0 374.0,618.0 374.0,678.0 254.0,678.0"/>
+<text text-anchor="middle" font-weight="600" x="314" y="636.5">watch</text>
+<text text-anchor="middle" x="314" y="652.5">polls around</text>
+<text text-anchor="middle" x="314" y="668.5">the clock</text>
 <polygon class="node" points="380.0,618.0 500.0,618.0 500.0,678.0 380.0,678.0"/>
-<text text-anchor="middle" font-weight="600" x="440" y="636.5">scorer</text>
-<text text-anchor="middle" x="440" y="652.5">grades the</text>
-<text text-anchor="middle" x="440" y="668.5">results</text>
-<polygon class="node" points="506.0,618.0 626.0,618.0 626.0,678.0 506.0,678.0"/>
-<text text-anchor="middle" font-weight="600" x="566" y="636.5">probe</text>
-<text text-anchor="middle" x="566" y="652.5">checks your</text>
-<text text-anchor="middle" x="566" y="668.5">connector</text>
-<text class="note" text-anchor="start" x="30" y="726">main analyst</text>
-<polygon class="node" points="142.0,692.0 234.0,692.0 248.0,722 234.0,752.0 142.0,752.0 128.0,722"/>
-<text text-anchor="middle" font-weight="600" x="188" y="710.5">runner</text>
-<text text-anchor="middle" x="188" y="726.5">the default</text>
-<text text-anchor="middle" x="188" y="742.5">AI analyst</text>
-<text class="note" text-anchor="start" x="30" y="800">close checks</text>
-<polygon class="node" points="128.0,766.0 248.0,766.0 248.0,826.0 128.0,826.0"/>
-<text text-anchor="middle" font-weight="600" x="188" y="784.5">verify</text>
-<text text-anchor="middle" x="188" y="800.5">runs the</text>
-<text text-anchor="middle" x="188" y="816.5">close checks</text>
-<text class="note" text-anchor="start" x="30" y="874">each check</text>
+<text text-anchor="middle" font-weight="600" x="440" y="636.5">mutate</text>
+<text text-anchor="middle" x="440" y="652.5">makes new</text>
+<text text-anchor="middle" x="440" y="668.5">test alerts</text>
+<text class="note" text-anchor="start" x="30" y="726">around a run</text>
+<polygon class="node" points="128.0,692.0 248.0,692.0 248.0,752.0 128.0,752.0"/>
+<text text-anchor="middle" font-weight="600" x="188" y="710.5">dossier</text>
+<text text-anchor="middle" x="188" y="726.5">collects search</text>
+<text text-anchor="middle" x="188" y="742.5">results</text>
+<polygon class="node" points="268.0,692.0 360.0,692.0 374.0,722 360.0,752.0 268.0,752.0 254.0,722"/>
+<text text-anchor="middle" font-weight="600" x="314" y="710.5">audit</text>
+<text text-anchor="middle" x="314" y="726.5">second look at</text>
+<text text-anchor="middle" x="314" y="742.5">closed alerts</text>
+<polygon class="node" points="380.0,692.0 500.0,692.0 500.0,752.0 380.0,752.0"/>
+<text text-anchor="middle" font-weight="600" x="440" y="710.5">scorer</text>
+<text text-anchor="middle" x="440" y="726.5">grades the</text>
+<text text-anchor="middle" x="440" y="742.5">results</text>
+<polygon class="node" points="506.0,692.0 626.0,692.0 626.0,752.0 506.0,752.0"/>
+<text text-anchor="middle" font-weight="600" x="566" y="710.5">probe</text>
+<text text-anchor="middle" x="566" y="726.5">checks your</text>
+<text text-anchor="middle" x="566" y="742.5">connector</text>
+<text class="note" text-anchor="start" x="30" y="800">main analyst</text>
+<polygon class="node" points="142.0,766.0 234.0,766.0 248.0,796 234.0,826.0 142.0,826.0 128.0,796"/>
+<text text-anchor="middle" font-weight="600" x="188" y="784.5">runner</text>
+<text text-anchor="middle" x="188" y="800.5">the default</text>
+<text text-anchor="middle" x="188" y="816.5">AI analyst</text>
+<text class="note" text-anchor="start" x="30" y="874">close checks</text>
 <polygon class="node" points="128.0,840.0 248.0,840.0 248.0,900.0 128.0,900.0"/>
-<text text-anchor="middle" font-weight="600" x="188" y="858.5">gates</text>
-<text text-anchor="middle" x="188" y="874.5">eight fixed</text>
-<text text-anchor="middle" x="188" y="890.5">close gates</text>
-<polygon class="node" points="268.0,840.0 360.0,840.0 374.0,870 360.0,900.0 268.0,900.0 254.0,870"/>
-<text text-anchor="middle" font-weight="600" x="314" y="858.5">skeptic</text>
-<text text-anchor="middle" x="314" y="874.5">second AI</text>
-<text text-anchor="middle" x="314" y="890.5">reviewer</text>
-<text class="note" text-anchor="start" x="30" y="948">building blocks</text>
+<text text-anchor="middle" font-weight="600" x="188" y="858.5">verify</text>
+<text text-anchor="middle" x="188" y="874.5">runs the</text>
+<text text-anchor="middle" x="188" y="890.5">close checks</text>
+<text class="note" text-anchor="start" x="30" y="948">each check</text>
 <polygon class="node" points="128.0,914.0 248.0,914.0 248.0,974.0 128.0,974.0"/>
-<text text-anchor="middle" font-weight="600" x="188" y="932.5">adapter</text>
-<text text-anchor="middle" x="188" y="948.5">connects to</text>
-<text text-anchor="middle" x="188" y="964.5">your SIEM</text>
-<polygon class="node" points="254.0,914.0 374.0,914.0 374.0,974.0 254.0,974.0"/>
-<text text-anchor="middle" font-weight="600" x="314" y="932.5">integrity</text>
-<text text-anchor="middle" x="314" y="948.5">did the AI</text>
-<text text-anchor="middle" x="314" y="964.5">search?</text>
-<polygon class="node" points="380.0,914.0 500.0,914.0 500.0,974.0 380.0,974.0"/>
-<text text-anchor="middle" font-weight="600" x="440" y="932.5">policy</text>
-<text text-anchor="middle" x="440" y="948.5">applies your</text>
-<text text-anchor="middle" x="440" y="964.5">rules</text>
-<polygon class="node" points="520.0,914.0 612.0,914.0 626.0,944 612.0,974.0 520.0,974.0 506.0,944"/>
-<text text-anchor="middle" font-weight="600" x="566" y="932.5">models</text>
-<text text-anchor="middle" x="566" y="948.5">talks to the</text>
-<text text-anchor="middle" x="566" y="964.5">AI provider</text>
-<text class="note" text-anchor="start" x="30" y="1022">helpers</text>
+<text text-anchor="middle" font-weight="600" x="188" y="932.5">gates</text>
+<text text-anchor="middle" x="188" y="948.5">eight fixed</text>
+<text text-anchor="middle" x="188" y="964.5">close gates</text>
+<polygon class="node" points="268.0,914.0 360.0,914.0 374.0,944 360.0,974.0 268.0,974.0 254.0,944"/>
+<text text-anchor="middle" font-weight="600" x="314" y="932.5">skeptic</text>
+<text text-anchor="middle" x="314" y="948.5">second AI</text>
+<text text-anchor="middle" x="314" y="964.5">reviewer</text>
+<text class="note" text-anchor="start" x="30" y="1022">building blocks</text>
 <polygon class="node" points="128.0,988.0 248.0,988.0 248.0,1048.0 128.0,1048.0"/>
-<text text-anchor="middle" font-weight="600" x="188" y="1006.5">clock</text>
-<text text-anchor="middle" x="188" y="1022.5">times and</text>
-<text text-anchor="middle" x="188" y="1038.5">cut-offs</text>
+<text text-anchor="middle" font-weight="600" x="188" y="1006.5">adapter</text>
+<text text-anchor="middle" x="188" y="1022.5">connects to</text>
+<text text-anchor="middle" x="188" y="1038.5">your SIEM</text>
 <polygon class="node" points="254.0,988.0 374.0,988.0 374.0,1048.0 254.0,1048.0"/>
-<text text-anchor="middle" font-weight="600" x="314" y="1006.5">query</text>
-<text text-anchor="middle" x="314" y="1022.5">searches the</text>
-<text text-anchor="middle" x="314" y="1038.5">practice logs</text>
+<text text-anchor="middle" font-weight="600" x="314" y="1006.5">integrity</text>
+<text text-anchor="middle" x="314" y="1022.5">did the AI</text>
+<text text-anchor="middle" x="314" y="1038.5">search?</text>
 <polygon class="node" points="380.0,988.0 500.0,988.0 500.0,1048.0 380.0,1048.0"/>
-<text text-anchor="middle" font-weight="600" x="440" y="1006.5">frame</text>
-<text text-anchor="middle" x="440" y="1022.5">makes log text</text>
-<text text-anchor="middle" x="440" y="1038.5">safe for AI</text>
-<polygon class="node" points="506.0,988.0 626.0,988.0 626.0,1048.0 506.0,1048.0"/>
-<text text-anchor="middle" font-weight="600" x="566" y="1006.5">schema</text>
-<text text-anchor="middle" x="566" y="1022.5">field names</text>
-<text text-anchor="middle" x="566" y="1038.5">it looks for</text>
+<text text-anchor="middle" font-weight="600" x="440" y="1006.5">policy</text>
+<text text-anchor="middle" x="440" y="1022.5">applies your</text>
+<text text-anchor="middle" x="440" y="1038.5">rules</text>
+<polygon class="node" points="520.0,988.0 612.0,988.0 626.0,1018 612.0,1048.0 520.0,1048.0 506.0,1018"/>
+<text text-anchor="middle" font-weight="600" x="566" y="1006.5">models</text>
+<text text-anchor="middle" x="566" y="1022.5">talks to the</text>
+<text text-anchor="middle" x="566" y="1038.5">AI provider</text>
 <polygon class="node" points="632.0,988.0 752.0,988.0 752.0,1048.0 632.0,1048.0"/>
-<text text-anchor="middle" font-weight="600" x="692" y="1006.5">miniyaml</text>
-<text text-anchor="middle" x="692" y="1022.5">reads settings</text>
-<text text-anchor="middle" x="692" y="1038.5">files</text>
-<text class="note" text-anchor="start" x="30" y="1100">inputs</text>
-<polygon class="node" points="133.0,1072.0 255.0,1072.0 243.0,1120.0 121.0,1120.0"/>
-<text text-anchor="middle" font-weight="600" x="188" y="1092.5">prompts/</text>
-<text text-anchor="middle" x="188" y="1108.5">included</text>
-<polygon class="node" points="273.0,1072.0 395.0,1072.0 383.0,1120.0 261.0,1120.0"/>
-<text text-anchor="middle" font-weight="600" x="328" y="1092.5">config/</text>
-<text text-anchor="middle" x="328" y="1108.5">yours to edit</text>
-<polygon class="node" points="413.0,1072.0 535.0,1072.0 523.0,1120.0 401.0,1120.0"/>
-<text text-anchor="middle" font-weight="600" x="468" y="1092.5">data guide</text>
-<text text-anchor="middle" x="468" y="1108.5">yours to write</text>
-<polygon class="node" points="553.0,1072.0 675.0,1072.0 663.0,1120.0 541.0,1120.0"/>
-<text text-anchor="middle" font-weight="600" x="608" y="1092.5">your data</text>
-<text text-anchor="middle" x="608" y="1108.5">alerts, answers</text>
-<polygon class="node" points="42.0,1164.0 66.0,1164.0 54.0,1184.0 30.0,1184.0"/>
-<text class="note" text-anchor="start" x="74" y="1178">input</text>
-<polygon class="node" points="150.0,1164.0 186.0,1164.0 186.0,1184.0 150.0,1184.0"/>
-<text class="note" text-anchor="start" x="194" y="1178">software only</text>
-<polygon class="node" points="354.0,1164.0 362.0,1164.0 376.0,1174 362.0,1184.0 354.0,1184.0 340.0,1174"/>
-<text class="note" text-anchor="start" x="384" y="1178">asks an AI</text>
+<text text-anchor="middle" font-weight="600" x="692" y="1006.5">assets</text>
+<text text-anchor="middle" x="692" y="1022.5">finds the</text>
+<text text-anchor="middle" x="692" y="1038.5">shipped files</text>
+<text class="note" text-anchor="start" x="30" y="1096">helpers</text>
+<polygon class="node" points="128.0,1062.0 248.0,1062.0 248.0,1122.0 128.0,1122.0"/>
+<text text-anchor="middle" font-weight="600" x="188" y="1080.5">clock</text>
+<text text-anchor="middle" x="188" y="1096.5">times and</text>
+<text text-anchor="middle" x="188" y="1112.5">cut-offs</text>
+<polygon class="node" points="254.0,1062.0 374.0,1062.0 374.0,1122.0 254.0,1122.0"/>
+<text text-anchor="middle" font-weight="600" x="314" y="1080.5">query</text>
+<text text-anchor="middle" x="314" y="1096.5">searches the</text>
+<text text-anchor="middle" x="314" y="1112.5">practice logs</text>
+<polygon class="node" points="380.0,1062.0 500.0,1062.0 500.0,1122.0 380.0,1122.0"/>
+<text text-anchor="middle" font-weight="600" x="440" y="1080.5">frame</text>
+<text text-anchor="middle" x="440" y="1096.5">makes log text</text>
+<text text-anchor="middle" x="440" y="1112.5">safe for AI</text>
+<polygon class="node" points="506.0,1062.0 626.0,1062.0 626.0,1122.0 506.0,1122.0"/>
+<text text-anchor="middle" font-weight="600" x="566" y="1080.5">schema</text>
+<text text-anchor="middle" x="566" y="1096.5">field names</text>
+<text text-anchor="middle" x="566" y="1112.5">it looks for</text>
+<polygon class="node" points="632.0,1062.0 752.0,1062.0 752.0,1122.0 632.0,1122.0"/>
+<text text-anchor="middle" font-weight="600" x="692" y="1080.5">miniyaml</text>
+<text text-anchor="middle" x="692" y="1096.5">reads settings</text>
+<text text-anchor="middle" x="692" y="1112.5">files</text>
+<text class="note" text-anchor="start" x="30" y="1174">inputs</text>
+<polygon class="node" points="133.0,1146.0 255.0,1146.0 243.0,1194.0 121.0,1194.0"/>
+<text text-anchor="middle" font-weight="600" x="188" y="1166.5">prompts/</text>
+<text text-anchor="middle" x="188" y="1182.5">included</text>
+<polygon class="node" points="273.0,1146.0 395.0,1146.0 383.0,1194.0 261.0,1194.0"/>
+<text text-anchor="middle" font-weight="600" x="328" y="1166.5">config/</text>
+<text text-anchor="middle" x="328" y="1182.5">yours to edit</text>
+<polygon class="node" points="413.0,1146.0 535.0,1146.0 523.0,1194.0 401.0,1194.0"/>
+<text text-anchor="middle" font-weight="600" x="468" y="1166.5">data guide</text>
+<text text-anchor="middle" x="468" y="1182.5">yours to write</text>
+<polygon class="node" points="553.0,1146.0 675.0,1146.0 663.0,1194.0 541.0,1194.0"/>
+<text text-anchor="middle" font-weight="600" x="608" y="1166.5">your data</text>
+<text text-anchor="middle" x="608" y="1182.5">alerts, answers</text>
+<polygon class="node" points="42.0,1238.0 66.0,1238.0 54.0,1258.0 30.0,1258.0"/>
+<text class="note" text-anchor="start" x="74" y="1252">input</text>
+<polygon class="node" points="150.0,1238.0 186.0,1238.0 186.0,1258.0 150.0,1258.0"/>
+<text class="note" text-anchor="start" x="194" y="1252">software only</text>
+<polygon class="node" points="354.0,1238.0 362.0,1238.0 376.0,1248 362.0,1258.0 354.0,1258.0 340.0,1248"/>
+<text class="note" text-anchor="start" x="384" y="1252">asks an AI</text>
 </svg>

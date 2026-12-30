@@ -289,8 +289,9 @@ analyst-in-a-box/
 ├── examples/         6-alert sample and a filled contract
 ├── benchmarks/       corpus generator, importers, report
 ├── tests/            unittest suite
-├── docs/             this file and the diagram generator
-├── SKILL.md          the whole SOC operator in one file, for any AI agent
+├── docs/             this file, the diagram generator, and references/ (connectors, examples)
+├── SKILL.md          the whole SOC operator in one page under 20 KB, for any AI agent
+├── pyproject.toml    the package, its two commands and the files that ship with it
 └── AGENTS.md         runbook for an agent setting it up
 ```
 
@@ -300,22 +301,23 @@ The rest of this page is for people changing the code. The diagrams are generate
 
 | Module | Imports |
 |---|---|
-| `__main__` | `adapter`, `audit`, `box_session`, `clock`, `gates`, `heal`, `http_server`, `integrity`, `mcp_server`, `models`, `mutate`, `policy`, `probe`, `purple`, `query`, `runner`, `scorer`, `skeptic`, `staged`, `verify`, `watch` |
+| `__main__` | `adapter`, `assets`, `audit`, `box_session`, `clock`, `doctor`, `gates`, `heal`, `http_server`, `integrity`, `mcp_server`, `models`, `mutate`, `policy`, `probe`, `purple`, `query`, `runner`, `scorer`, `skeptic`, `staged`, `verify`, `watch` |
 | `adapter` | `clock`, `query` |
 | `audit` | `adapter`, `clock`, `frame`, `models`, `runner` |
-| `box_session` | `adapter`, `audit`, `clock`, `dossier`, `engineer`, `gates`, `heal`, `policy`, `probe`, `purple`, `query`, `runner`, `schema`, `soc`, `staged`, `verify`, `watch`, `world` |
+| `box_session` | `adapter`, `assets`, `audit`, `clock`, `dossier`, `engineer`, `gates`, `heal`, `policy`, `probe`, `purple`, `query`, `runner`, `schema`, `soc`, `staged`, `verify`, `watch`, `world` |
+| `doctor` | `assets`, `box_session`, `gates`, `http_server`, `mcp_server`, `policy` |
 | `dossier` | `frame`, `runner`, `schema` |
 | `engineer` | `adapter`, `clock`, `dossier`, `gates`, `heal`, `probe`, `query`, `schema`, `soc`, `world` |
 | `gates` | `adapter`, `clock`, `integrity`, `policy`, `query`, `schema` |
 | `heal` | `adapter`, `clock`, `dossier`, `gates`, `query`, `soc`, `watch`, `world` |
-| `http_server` | `box_session` |
-| `mcp_server` | `box_session`, `frame` |
+| `http_server` | `assets`, `box_session` |
+| `mcp_server` | `assets`, `box_session`, `frame` |
 | `models` | `miniyaml` |
 | `mutate` | `adapter`, `clock`, `probe`, `query`, `runner`, `schema`, `scorer` |
 | `policy` | `miniyaml` |
 | `probe` | `adapter`, `clock`, `query`, `schema` |
 | `purple` | `adapter`, `clock`, `dossier`, `gates`, `integrity`, `policy`, `query`, `runner`, `soc` |
-| `runner` | `clock`, `frame`, `models`, `verify` |
+| `runner` | `assets`, `clock`, `frame`, `models`, `verify` |
 | `scorer` | `clock` |
 | `skeptic` | `frame`, `models` |
 | `soc` | `adapter`, `clock`, `dossier`, `gates`, `runner`, `schema`, `world` |
@@ -324,7 +326,7 @@ The rest of this page is for people changing the code. The diagrams are generate
 | `watch` | `adapter`, `audit`, `clock`, `models`, `runner`, `scorer` |
 | `world` | `clock`, `dossier`, `schema`, `watch` |
 
-`clock`, `frame`, `integrity`, `miniyaml`, `query`, `schema` import no other harness module.
+`assets`, `clock`, `frame`, `integrity`, `miniyaml`, `query`, `schema` import no other harness module.
 
 ### Two engines
 
@@ -355,7 +357,7 @@ The judge can be a different, stronger model: `--judge-model`. The diagrams show
 
 #### Entry point: `__main__.py`
 
-Run as `python3 -m harness <command>`.
+Run as `python3 -m harness <command>` from a clone, or as `analyst-in-a-box <command>` or `soc-box <command>` once installed.
 
 | Command | Function | Purpose |
 |---|---|---|
@@ -369,6 +371,7 @@ Run as `python3 -m harness <command>`.
 | `gate` | `cmd_gate` | rule on one decision given as JSON; exit 0 only for `auto_close`, 1 for an escalation, 2 for bad input |
 | `mcp` | `cmd_mcp`, `run_box` | serve the box to an MCP client over stdio |
 | `serve` | `cmd_serve`, `run_box` | serve the box over HTTP with an OpenAPI description |
+| `doctor` | `cmd_doctor` | check this installation without network or writes; exit 0 only when every check passes, 1 otherwise |
 | `soc discover`, `soc correlate`, `soc hunts`, `soc purple` | `cmd_soc_discover`, `cmd_soc_correlate`, `cmd_soc_hunts`, `cmd_soc_purple` | the SOC missions from a shell, with no model |
 | `soc heal` | `cmd_soc_heal` | backtest, plan and verify a heal from JSON files, or print the healing report; exit 0 only when nothing is refused or waiting for a person |
 | `soc engineer` | `cmd_soc_engineer` | grade a rule catalog and the log pipeline, validate or tune one rule; exit 1 when a rule fails or has no safe tuning, 2 for bad input |
@@ -394,8 +397,28 @@ Run as `python3 -m harness <command>`.
 | `run_audit`, `emit_audit`, `audit_progress` | run, print and report audit progress |
 | `emit_score`, `truth_for`, `verify_label` | write `summary.json`, find the truth file, name a run's verify mode |
 | `add_thresholds`, `threshold_args`, `output_format` | shared CLI flags |
-| `options_from`, `split_list`, `slug`, `first_existing` | parse options and pick default paths (`*.local.*` wins) |
+| `options_from`, `split_list`, `slug` | parse options |
+| `program_name` | show the command that was typed in the help text |
 | `UsageError` | bad command line or missing input |
+
+#### Runtime files: `assets.py`
+
+`SKILL.md`, the reference pages, prompts, contract template and default config live once, at the top of the repository. `pyproject.toml` maps them into the package as `harness/_assets/` when a wheel is built, so nothing is copied in git and the lookup works for `pip`, `pip --user`, `--target` and `uvx`.
+
+| Name | Purpose |
+|---|---|
+| `RUNTIME_ASSETS` | every file that ships; a test compares it with the list in `pyproject.toml` |
+| `in_checkout`, `asset_root`, `asset_path`, `read_asset` | find a shipped file: `harness/_assets/` when it exists, otherwise the repository |
+| `user_path`, `user_or_bundled` | your own `config/` files: in the repository, or in the working directory when installed. `*.local.*` wins |
+
+#### Self-check: `doctor.py`
+
+| Function | Purpose |
+|---|---|
+| `examine`, `attempt`, `render` | run all seven checks, so that one failure hides no other, and print them |
+| `check_python`, `check_assets`, `check_skill_size` | Python version, shipped files, `SKILL.md` at most 20,000 bytes |
+| `check_gates` | the example case must close, and must escalate once text is injected |
+| `check_openapi`, `check_mcp`, `check_discovery` | at most 30 operations, an MCP handshake in memory, discovery from variable names only |
 
 #### Investigation: `runner.py`
 

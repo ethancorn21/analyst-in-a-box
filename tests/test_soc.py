@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+import posixpath
 import re
 import tempfile
 import unittest
@@ -9,6 +10,8 @@ from unittest import mock
 
 from harness.__main__ import main
 from harness.box_session import OPERATIONS, AnalystBox, BoxError, Conflict
+from harness.engineer import CHECKS as VALIDATION_CHECKS
+from harness.heal import AUTO_APPLY_TIER, CONTAIN_ACTIONS
 from harness.http_server import ROUTES
 from harness.mcp_server import McpServer
 from harness.purple import CAUGHT, MISSED, NOT_ASSESSED, STATUSES, UNDETECTED, UNLOGGED, PurpleError, assess_finding, gather_evidence, purple_summary, render_purple
@@ -761,24 +764,41 @@ class RepositoryTests(unittest.TestCase):
     def test_gates_know_no_vendor(self):
         self.assertEqual(connectors_in(read(ROOT, "harness", "gates.py")), {})
 
-    def test_skill_matches_the_software(self):
-        skill = read(ROOT, "SKILL.md")
+    def test_connectors_match_the_catalog(self):
+        connectors = read(ROOT, "docs", "references", "connectors.md")
         for entry in CONNECTOR_CATALOG.values():
-            row = next((line for line in skill.splitlines() if line.startswith(f"| {entry['name']} |")), "")
+            row = next((line for line in connectors.splitlines() if line.startswith(f"| {entry['name']} |")), "")
             for scope in entry["recommended_readonly_scopes"] + entry["dangerous_write_scopes"]:
                 self.assertIn(scope if " " in scope else f"`{scope}`", row)
-        for name in (*RESPONSE_ACTIONS, *STATUSES, "world-model.md", "adapter-contract.md", "coverage-map.md", "known-good.md", "purple-team.md", "/web/api/v2.1/dv/init-query",
-                     *LINUX_HUNTS, "B2. Local Linux host (no SIEM required)", "sandbox-injected `AWS_CA_BUNDLE`", "event_driven"):
+        self.assertIn("## B2. Local Linux host (no SIEM required)", connectors)
+
+    def test_the_core_alone_matches_the_software(self):
+        skill = read(ROOT, "SKILL.md")
+        self.assertLessEqual(len(skill.encode("utf-8")), 20_000)
+        for name in (*RESPONSE_ACTIONS, *CONTAIN_ACTIONS, *AUTO_APPLY_TIER, *STATUSES, *HUNT_PLAYBOOKS, *VALIDATION_CHECKS, "world-model.md", "adapter-contract.md", "coverage-map.md", "known-good.md",
+                     "purple-team.md", "soc-grade.md"):
+            self.assertIn(f"`{name}`", skill)
+        for name in ("sandbox-injected `AWS_CA_BUNDLE`", "event_driven", "Run Phase 0 immediately"):
             self.assertIn(name, skill)
-        self.assertEqual(len(re.findall(r"(?m)^## Mission \d", skill)), len(MISSIONS) + 1)
+        self.assertEqual(re.findall(r"(?m)^## Mission (\d):", skill), [str(number) for number in range(1, len(MISSIONS) + 2)])
+
+    def test_examples_guide_every_hunt_and_action(self):
+        examples = read(ROOT, "docs", "references", "examples.md")
+        for name in (*HUNT_PLAYBOOKS, *RESPONSE_ACTIONS, *CONTAIN_ACTIONS):
+            self.assertIn(f"`{name}`", examples)
 
     def test_links_between_documents_work(self):
-        documents = {name: read(ROOT, *name.split("/")) for name in ("SKILL.md", "README.md", "AGENTS.md", "docs/architecture.md")}
+        names = ("SKILL.md", "README.md", "AGENTS.md", "docs/architecture.md", "docs/references/connectors.md", "docs/references/examples.md")
+        documents = {name: read(ROOT, *name.split("/")) for name in names}
         anchors = {name: {re.sub(r"[^\w\- ]", "", title.lower()).replace(" ", "-") for title in re.findall(r"(?m)^#+ (.+)$", re.sub(r"(?s)```.*?```", "", text))} for name, text in documents.items()}
         for name, text in documents.items():
-            for target, anchor in re.findall(r"\]\(([\w./-]*)#([^)]+)\)", text):
-                if not target or target in documents:
-                    self.assertIn(anchor, anchors[target or name], f"{name} -> {target}")
+            for target, anchor in re.findall(r"\]\((?!https?:)([^)#\s]*)(?:#([^)\s]+))?\)", text):
+                found = posixpath.normpath(posixpath.join(posixpath.dirname(name), target)) if target else name
+                self.assertTrue(os.path.exists(os.path.join(ROOT, *found.split("/"))), f"{name} -> {target}")
+                if anchor and found in documents:
+                    self.assertIn(anchor, anchors[found], f"{name} -> {found}")
+            for path in re.findall(r"raw\.githubusercontent\.com/ethancorn21/analyst-in-a-box/main/([\w./-]+)", text):
+                self.assertTrue(os.path.isfile(os.path.join(ROOT, *path.split("/"))), f"{name} -> {path}")
 
     def test_private_state_is_ignored(self):
         self.assertIn(".soc-box/", read(ROOT, ".gitignore").splitlines())

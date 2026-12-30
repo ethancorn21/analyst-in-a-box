@@ -5,7 +5,7 @@ import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 
-from . import __version__
+from . import __version__, assets
 from .box_session import ALERT, ENGINEER_RULES, OPERATIONS, OWN_TOOLS, PROPOSAL, UNTRUSTED, BoxError, gate_payload
 
 MAX_BODY_BYTES = 32 * 1024 * 1024
@@ -67,6 +67,10 @@ ROUTES = (
           in_openapi=False),
     Route("GET", "/SKILL.md", "getSkill", "The operating procedure for an AI agent.", lambda server, body, path: server.box.instructions(), media=MARKDOWN, public=True,
           in_openapi=False),
+    Route("GET", "/references/connectors.md", "getConnectors", "Least-privilege scopes, read-only API recipes and Linux host commands.",
+          lambda server, body, path: server.box.document(assets.CONNECTORS), media=MARKDOWN, public=True, in_openapi=False),
+    Route("GET", "/references/examples.md", "getExamples", "A runnable gate case, contract, Decision JSON, brief and heal receipt.",
+          lambda server, body, path: server.box.document(assets.EXAMPLES), media=MARKDOWN, public=True, in_openapi=False),
     Route("GET", "/openapi.json", "getOpenapi", "This API as an OpenAPI 3.1 document.", lambda server, body, path: openapi(server, path["base"]), public=True, in_openapi=False),
     Route("GET", "/v1/health", "getHealth", "Liveness check.", lambda server, body, path: {"ok": True, "name": "analyst-in-a-box", "version": __version__}, public=True,
           in_openapi=False),

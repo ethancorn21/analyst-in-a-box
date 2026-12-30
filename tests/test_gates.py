@@ -539,9 +539,14 @@ class GateCommandTests(GateCase):
 class SkillTests(GateCase):
     def setUp(self):
         self.skill = read(os.path.join(ROOT, "SKILL.md"))
+        self.connectors, self.examples = (read(os.path.join(ROOT, "docs", "references", name)) for name in ("connectors.md", "examples.md"))
 
     def blocks(self, language):
-        return re.findall(rf"```{language}\n(.*?)```", self.skill, re.S)
+        return re.findall(rf"```{language}\n(.*?)```", self.examples, re.S)
+
+    def test_no_page_outgrows_a_web_fetcher(self):
+        for page in (self.skill, self.connectors, self.examples):
+            self.assertLessEqual(len(page.encode("utf-8")), 20_000)
 
     def test_frontmatter(self):
         head = re.match(r'---\nname: analyst-in-a-box\ndescription: "([^"\n]+)"\n---\n', self.skill)
@@ -559,11 +564,25 @@ class SkillTests(GateCase):
                                    stdin=json.dumps(case))
         self.assertEqual((code, json.loads(out)["warnings"]), (0, []))
 
-    def test_it_names_every_gate_and_recipe(self):
-        for name in ("execution_integrity", "clock_and_search_safety", "positive_attribution", "telemetry_injection_guard", "lookalike_and_external_egress_guard",
-                     "session_and_auth_continuity_guard", "policy_and_citation_falsification_guard", "/services/search/jobs/export",
-                     "api.loganalytics.io/v1/workspaces/", "/_query", "/api/v1/repositories/", "/api/v1/logs", "/api/v2/logs/events/search", *CHECKS):
-            self.assertIn(name, self.skill)
+    def test_the_core_alone_names_every_gate_and_basis(self):
+        gates = ("execution_integrity", "clock_and_search_safety", "positive_attribution", "telemetry_injection_guard", "lookalike_and_external_egress_guard",
+                 "session_and_auth_continuity_guard", "policy_and_citation_falsification_guard")
+        self.assertEqual(tuple(re.findall(r"(?m)^\| \d \| `(\w+)` \|", self.skill)), gates)
+        for name in (*CHECKS, "owner", "authorized_change", "standing_grant", "documented_automation", "auto_close", "escalate_tp", "escalate_human"):
+            self.assertIn(f"`{name}`", self.skill)
+
+    def test_the_contract_shape_in_the_core_is_the_one_in_the_example(self):
+        contract = self.blocks("markdown")[0]
+        for label in ("## Query tool", "## Connected modules and event types", "## Shared keys", "## Organization", "- Own domains:", "- Approved partners:", "- Corporate egress:", "- Known automation:",
+                      "| Module | What it logs | Event-type field | Event types present |", "| Concept | Field(s) | Notes |", "event_id", "timestamp", "principal", "durable_asset_id", "session", "origin",
+                      "target", "destination", "auth_record"):
+            self.assertIn(label, self.skill)
+            self.assertIn(label, contract)
+
+    def test_connectors_hold_every_recipe(self):
+        for path in ("/services/search/jobs/export", "api.loganalytics.io/v1/workspaces/", "/_query", "/api/v1/repositories/", "/api/v1/logs", "/api/v2/logs/events/search",
+                     "/web/api/v2.1/dv/init-query"):
+            self.assertIn(path, self.connectors)
 
 
 @unittest.skipUnless(os.path.isdir(BENCHMARKS), "benchmark corpora are not generated")

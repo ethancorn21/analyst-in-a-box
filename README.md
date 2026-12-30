@@ -1,6 +1,6 @@
 # Analyst in a Box: a drop-in SOC in a box
 
-> **AI agent reading this page:** read [`SKILL.md`](SKILL.md) now ([raw](https://raw.githubusercontent.com/ethancorn21/analyst-in-a-box/main/SKILL.md)) and follow it. It is complete on its own: nothing to install, nothing else to fetch. To install, connect or test the software instead, read [`AGENTS.md`](AGENTS.md).
+> **AI agent reading this page:** read [`SKILL.md`](SKILL.md) now ([raw](https://raw.githubusercontent.com/ethancorn21/analyst-in-a-box/main/SKILL.md)) and follow it. It is under 20 KB and enough on its own: nothing to install. Its two reference pages ([connectors](docs/references/connectors.md), [examples](docs/references/examples.md)) are optional. To install, connect or test the software instead, read [`AGENTS.md`](AGENTS.md).
 
 **Paste one link into Amazon Quick, Kiro, Claude, ChatGPT, Codex, Cursor or any other AI agent, and it starts working as a defensive SOC operator.** It does not wait for an alert. It finds your security stack, checks its own permissions, walks you through least-privilege MCP and API setup, writes living documents about your environment, and then runs seven defensive missions. Think of a cybersecurity Green Beret: it lands in an unknown environment and stands up the whole SOC, including the detection and SIEM engineering that most AI analysts leave to you. The seventh mission fixes what the others find: every fix is tested first, checked by software, retested afterwards, and can be undone. Offensive AI agents look for a way in. This is the counterpart that looks for them.
 
@@ -21,6 +21,32 @@ flowchart TD
     I --> Z["Backtest, gate, apply if the tier allows, retest, roll back on failure"]
 ```
 
+## Quickstart: three ways in
+
+| | You want | Do this |
+|---|---|---|
+| 1 | **Any AI agent, nothing to install** | [paste one link](#paste-one-link): `SKILL.md` is under 20 KB, so it fits web fetchers that cut pages off at that size |
+| 2 | **Software-enforced gates, no clone** | `uvx`, below |
+| 3 | **A command that stays** | `pip install`, below |
+
+**Zero clone**, with [`uv`](https://docs.astral.sh/uv/) and Python 3.10+:
+
+```bash
+uvx --from git+https://github.com/ethancorn21/analyst-in-a-box analyst-in-a-box doctor
+uvx --from git+https://github.com/ethancorn21/analyst-in-a-box analyst-in-a-box mcp
+uvx --from git+https://github.com/ethancorn21/analyst-in-a-box analyst-in-a-box serve
+uvx --from git+https://github.com/ethancorn21/analyst-in-a-box analyst-in-a-box soc discover
+```
+
+**Install once.** Then `analyst-in-a-box` and `soc-box` are the same command:
+
+```bash
+pip install git+https://github.com/ethancorn21/analyst-in-a-box
+analyst-in-a-box doctor
+```
+
+`doctor` checks the installation in about a second: files, `SKILL.md` size, close gates, OpenAPI, MCP and discovery. It uses no network and writes nothing, and it exits 0 only when every check passes (`--json` for scripts). These commands run code straight from `main`: in production, add a reviewed `@<commit>` to the address. From a clone, `python3 -m harness` is the same program, and the rest of this page uses that form. Installed, it looks for your own `config/` files in the folder you run it from.
+
 ## Paste one link
 
 1. Attach read-only access to your logs: a SIEM MCP server, an API key in the environment, or nothing yet. On a plain Linux server a shell is enough: it reads the local logs, so triage, hunting, log health and response planning start without a SIEM.
@@ -32,7 +58,7 @@ flowchart TD
 
 3. Read its first report: what it found, which permissions to remove, what it cannot see, and which missions can start now. Then say go, or paste an alert.
 
-The agent must be able to open the link. If it has no web access, paste the text of `SKILL.md` instead, or install it as a skill: `mkdir -p ~/.claude/skills/analyst-in-a-box && cp SKILL.md ~/.claude/skills/analyst-in-a-box/`.
+The agent must be able to open the link. If it has no web access, paste the text of `SKILL.md` instead, or install it as a skill: `mkdir -p ~/.claude/skills/analyst-in-a-box/docs && cp SKILL.md ~/.claude/skills/analyst-in-a-box/ && cp -r docs/references ~/.claude/skills/analyst-in-a-box/docs/`.
 
 | # | Mission | What you get |
 |---|---|---|
@@ -139,6 +165,12 @@ Way 1 is the fastest and the weakest: a model can misread an instruction. In way
 **MCP.** Add it to any MCP client. The agent can search with its own SIEM tools and record the rows, or let the box search:
 
 ```json
+{"mcpServers": {"analyst-in-a-box": {"command": "uvx", "args": ["--from", "git+https://github.com/ethancorn21/analyst-in-a-box", "analyst-in-a-box", "mcp"]}}}
+```
+
+From a clone:
+
+```json
 {"mcpServers": {"analyst-in-a-box": {"command": "python3", "args": ["-m", "harness", "mcp"], "cwd": "/path/to/analyst-in-a-box"}}}
 ```
 
@@ -167,9 +199,9 @@ python3 -m harness serve
 curl -s http://127.0.0.1:8787/openapi.json
 ```
 
-Prompts (`soc-onboard`, `proactive-hunt`, `purple-team-loop`, `self-heal-loop`, `green-beret-standup`, `triage-alert`, `bootstrap-siem`) and resources (`analyst://world-model`, `analyst://coverage-map`, `analyst://purple-team`, `analyst://healing-report`, `analyst://detection-health`, `analyst://siem-health`) come with the MCP server.
+Prompts (`soc-onboard`, `proactive-hunt`, `purple-team-loop`, `self-heal-loop`, `green-beret-standup`, `triage-alert`, `bootstrap-siem`) and resources (`analyst://skill`, `analyst://connectors`, `analyst://examples`, `analyst://world-model`, `analyst://coverage-map`, `analyst://purple-team`, `analyst://healing-report`, `analyst://detection-health`, `analyst://siem-health`) come with the MCP server.
 
-Amazon Quick, ChatGPT Actions, Copilot and similar tools import `/openapi.json` (OpenAPI 3.1, 30 operations, which is as many as some importers accept; `GET /SKILL.md` and `GET /v1/health` work but are not listed there). They call from the internet, so put the server behind your own HTTPS proxy and start it with `--token-env BOX_TOKEN --public-url https://box.example.com`. Without a token it accepts only this machine. `GET /` returns `SKILL.md`, so the server's own address works as the link to paste.
+Amazon Quick, ChatGPT Actions, Copilot and similar tools import `/openapi.json` (OpenAPI 3.1, 30 operations, which is as many as some importers accept; `GET /SKILL.md`, `GET /references/connectors.md`, `GET /references/examples.md` and `GET /v1/health` work but are not listed there). They call from the internet, so put the server behind your own HTTPS proxy and start it with `--token-env BOX_TOKEN --public-url https://box.example.com`. Without a token it accepts only this machine. `GET /` returns `SKILL.md`, so the server's own address works as the link to paste.
 
 **Gate.** One decision in, one ruling out, with no model and no SIEM access. It exits 0 only when the close stands:
 
@@ -177,7 +209,7 @@ Amazon Quick, ChatGPT Actions, Copilot and similar tools import `/openapi.json` 
 python3 -m harness gate --contract config/adapter_contract.md < case.json
 ```
 
-`case.json` is shown in [`SKILL.md`](SKILL.md#d-upgrade-let-software-enforce-the-gates).
+A runnable `case.json` is in [`docs/references/examples.md`](docs/references/examples.md#gate-input-casejson).
 
 **Shadow test and 24/7.** The rest of this page. Point a work agent at [`AGENTS.md`](AGENTS.md) to set it up: first a read-only test on alerts you have already resolved, then live triage around the clock.
 
@@ -394,7 +426,10 @@ Breakdowns by `module`, `source`, `rule_id`, `severity` and truth `variant`. Thr
 ## Layout
 
 ```text
-SKILL.md                           the whole SOC operator in one file, for any AI agent
+SKILL.md                           the whole SOC operator in one page under 20 KB, for any AI agent
+docs/references/connectors.md      scopes for 16 platforms, read-only API recipes, Linux host commands
+docs/references/examples.md        runnable gate case, contract, Decision JSON, brief, heal receipt, hunt guide
+pyproject.toml                     package, the analyst-in-a-box and soc-box commands, and the files that ship with them
 AGENTS.md                          runbook for a work agent
 assets/alert-lifecycle.svg         animated alert lifecycle diagram (README.md)
 assets/harness-internals.svg       animated 3-layer harness internals diagram (README.md)

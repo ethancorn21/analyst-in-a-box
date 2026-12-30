@@ -7,7 +7,7 @@ import threading
 from collections import OrderedDict
 from datetime import datetime, timezone
 
-from . import __version__, engineer, heal, probe, purple, soc, watch
+from . import __version__, assets, engineer, heal, probe, purple, soc, watch
 from .adapter import AdapterError, SIEMAdapter
 from .audit import sampled
 from .clock import iso, parse_duration, parse_time
@@ -21,9 +21,6 @@ from .staged import clean_hypotheses, decision_record, model_text, text_list, tr
 from .verify import Verifier
 from .world import CONNECTOR_CATALOG, WorldModel, audit_permissions as world_audit
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SKILL_PATH = os.path.join(ROOT, "SKILL.md")
-CONTRACT_TEMPLATE = os.path.join(ROOT, "templates", "adapter-contract.template.md")
 MIN_CONFIDENCE = 0.80
 RECORDED_ROWS = 1000
 KEPT_CASES = 500
@@ -219,9 +216,13 @@ class AnalystBox:
                     "state_dir": self.state.folder if self.state else None, "warnings": self.warnings()}
 
     def instructions(self):
-        if not os.path.exists(SKILL_PATH):
-            raise NotFound("SKILL.md is not installed next to the harness package; read it from the repository")
-        return read_text(SKILL_PATH)
+        return self.document(assets.SKILL)
+
+    def document(self, name):
+        try:
+            return assets.read_asset(name)
+        except FileNotFoundError:
+            raise NotFound(f"{name} is not part of this installation; read it from the repository")
 
     def get_contract(self):
         return {"contract": self.contract, "configured": bool(self.contract.strip()), "warnings": self.warnings()}
@@ -244,7 +245,7 @@ class AnalystBox:
             report = self.report_from_rows([flatten(row) for row in sample_rows], sample_query, dialect)
         else:
             raise BoxError("pass sample_rows: a few whole raw events from each log source")
-        draft = probe.draft_contract(read_text(CONTRACT_TEMPLATE), report)
+        draft = probe.draft_contract(assets.read_asset(assets.CONTRACT_TEMPLATE), report)
         return {"draft": draft, "shared_keys": report["shared_keys"], "unfilled": len(PLACEHOLDER.findall(strip_comments(draft))),
                 "problems": report.get("problems", []), "next": "check every candidate field, fill in each {{...}} (own domains first), then set the contract"}
 

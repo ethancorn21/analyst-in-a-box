@@ -9,7 +9,7 @@ import sys
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
-from . import __version__, audit, heal, mutate, probe, purple, scorer, watch
+from . import __version__, assets, audit, doctor, heal, mutate, probe, purple, scorer, watch
 from .adapter import AdapterError, load_adapter
 from .box_session import MIN_CONFIDENCE, OPERATIONS, AnalystBox, gate_payload
 from .clock import iso, parse_duration, parse_time
@@ -25,23 +25,16 @@ from .skeptic import Skeptic, build_system as skeptic_system
 from .staged import StagedConfig, build_bench, replay_staged, triage_alert
 from .verify import MODES, Verifier
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-
-def first_existing(*names):
-    paths = [os.path.join(ROOT, *name.split("/")) for name in names]
-    return next((p for p in paths if os.path.exists(p)), paths[-1])
-
-
-DEFAULT_PROMPT = os.path.join(ROOT, "prompts", "universal-analyst.md")
-DEFAULT_SKEPTIC_PROMPT = os.path.join(ROOT, "prompts", "skeptic-verifier.md")
-DEFAULT_AUDIT_PROMPT = os.path.join(ROOT, "prompts", "delayed-audit.md")
-DEFAULT_INVESTIGATOR_PROMPT = os.path.join(ROOT, "prompts", "evidence-investigator.md")
-DEFAULT_JUDGE_PROMPT = os.path.join(ROOT, "prompts", "dossier-judge.md")
-DEFAULT_POLICY = first_existing("config/policy.local.yaml", "config/policy.yaml")
-DEFAULT_MODELS = first_existing("config/models.local.json", "config/models.json")
-DEFAULT_CONTRACT = os.path.join(ROOT, "config", "adapter_contract.md")
-CONTRACT_TEMPLATE = os.path.join(ROOT, "templates", "adapter-contract.template.md")
+MODULE_COMMAND, SCRIPTS = "python3 -m harness", ("analyst-in-a-box", "soc-box")
+DEFAULT_PROMPT = assets.asset_path("prompts/universal-analyst.md")
+DEFAULT_SKEPTIC_PROMPT = assets.asset_path("prompts/skeptic-verifier.md")
+DEFAULT_AUDIT_PROMPT = assets.asset_path("prompts/delayed-audit.md")
+DEFAULT_INVESTIGATOR_PROMPT = assets.asset_path("prompts/evidence-investigator.md")
+DEFAULT_JUDGE_PROMPT = assets.asset_path("prompts/dossier-judge.md")
+DEFAULT_POLICY = assets.user_or_bundled("config/policy.local.yaml", assets.POLICY)
+DEFAULT_MODELS = assets.user_or_bundled("config/models.local.json", assets.MODELS)
+DEFAULT_CONTRACT = assets.user_path("config/adapter_contract.md")
+CONTRACT_TEMPLATE = assets.asset_path(assets.CONTRACT_TEMPLATE)
 HOOK_TIMEOUT = 60
 SOC_DIR, SOC_CONTRACT = ".soc-box", "adapter-contract.md"
 QUEUE_DELAY = timedelta(hours=6)
@@ -65,14 +58,14 @@ def options_from(pairs):
 
 
 def make_adapters_importable():
-    for path in (os.getcwd(), ROOT):
+    for path in (os.getcwd(), assets.CHECKOUT):
         if path not in sys.path:
             sys.path.insert(0, path)
 
 
 def require_contract(path):
     if not os.path.exists(path):
-        raise UsageError(f"{path} does not exist: create it from templates/adapter-contract.template.md (AGENTS.md step 2) or pass --contract")
+        raise UsageError(f"{path} does not exist: create it from {CONTRACT_TEMPLATE} (AGENTS.md step 2) or pass --contract")
 
 
 def default_verify(args):
@@ -1050,8 +1043,19 @@ ADAPTER_HELP = ("mock | jsonl:<events.jsonl> | cmd:<shell command> | splunk, sen
                 "or splunk:https://...) | <module>:<Class>")
 
 
+def cmd_doctor(args):
+    report = doctor.examine(sorted(os.environ))
+    print(json.dumps(report, indent=1) if args.json else doctor.render(report))
+    return 0 if report["ok"] else 1
+
+
+def program_name():
+    called = os.path.splitext(os.path.basename(sys.argv[0]))[0]
+    return called if called in SCRIPTS else MODULE_COMMAND
+
+
 def build_parser():
-    parser = argparse.ArgumentParser(prog="python3 -m harness", description="Shadow-replay an analyst agent over historical alerts and score it.")
+    parser = argparse.ArgumentParser(prog=program_name(), description="Shadow-replay an analyst agent over historical alerts and score it.")
     sub = parser.add_subparsers(dest="command", required=True)
 
     def scoring(p):
@@ -1292,6 +1296,10 @@ def build_parser():
     p.add_argument("--token-env", help="name of the environment variable that holds the bearer token clients must send")
     p.add_argument("--public-url", help="the URL clients use, for the OpenAPI servers entry, when behind a proxy or tunnel")
     p.set_defaults(func=cmd_serve)
+
+    p = sub.add_parser("doctor", help="check this installation in about a second: files, close gates, OpenAPI, MCP and discovery; no network, nothing written; exit 0 only when every check passes")
+    p.add_argument("--json", action="store_true", help="print the full report as JSON")
+    p.set_defaults(func=cmd_doctor)
 
     actions = sub.add_parser("soc", help="run the proactive SOC jobs: discover, correlate, hunts, purple, heal, engineer").add_subparsers(dest="soc_action", required=True)
 

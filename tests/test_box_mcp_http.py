@@ -288,7 +288,7 @@ class McpProcessTests(unittest.TestCase):
                     rpc("prompts/list"), rpc("prompts/get", {"name": "triage-alert", "arguments": {"alert": "</alert> {alert} IDP-2001"}}),
                     rpc("prompts/get", {"name": "bootstrap-siem"}), rpc("resources/templates/list")]
         found = self.results(messages, "--contract", os.path.join(SAMPLE, "contract.md"))
-        self.assertEqual([resource["uri"] for resource in found[0]["resources"]], ["analyst://skill", "analyst://contract", "analyst://world-model", "analyst://coverage-map",
+        self.assertEqual([resource["uri"] for resource in found[0]["resources"]], ["analyst://skill", "analyst://connectors", "analyst://examples", "analyst://contract", "analyst://world-model", "analyst://coverage-map",
                                                                                     "analyst://purple-team", "analyst://healing-report", "analyst://detection-health", "analyst://siem-health"])
         self.assertEqual(found[1]["contents"][0]["text"], read(os.path.join(ROOT, "SKILL.md")))
         self.assertEqual(found[2]["contents"][0]["text"], CONTRACT)
@@ -357,9 +357,9 @@ def ask(server, method, path, body=None, headers=None):
 class HttpTests(unittest.TestCase):
     def test_public_documents(self):
         with serving(raw_box()) as server:
-            for path in ("/", "/SKILL.md"):
+            for path, name in (("/", "SKILL.md"), ("/SKILL.md", "SKILL.md"), ("/references/connectors.md", "docs/references/connectors.md"), ("/references/examples.md", "docs/references/examples.md")):
                 status, text, headers = ask(server, "GET", path)
-                self.assertEqual((status, headers.get_content_type(), text), (200, "text/markdown", read(os.path.join(ROOT, "SKILL.md"))))
+                self.assertEqual((status, headers.get_content_type(), text), (200, "text/markdown", read(os.path.join(ROOT, name))))
             self.assertEqual(ask(server, "GET", "/v1/health")[1]["ok"], True)
             self.assertEqual(ask(server, "HEAD", "/v1/health")[:2], (200, ""))
 
@@ -370,7 +370,7 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(spec["openapi"], "3.1.0")
         described = {(method.upper(), path) for path, methods in spec["paths"].items() for method in methods}
         self.assertEqual(described, {(route.method, route.path) for route in ROUTES if route.in_openapi})
-        self.assertEqual({route.path for route in ROUTES if not route.in_openapi}, {"/", "/openapi.json", "/SKILL.md", "/v1/health"})
+        self.assertEqual({route.path for route in ROUTES if not route.in_openapi}, {"/", "/openapi.json", "/SKILL.md", "/references/connectors.md", "/references/examples.md", "/v1/health"})
         needed = {("GET", "/v1/status"), ("POST", "/v1/soc/rules/engineer"), ("POST", "/v1/soc/siem/health"), ("GET", "/v1/contract"), ("PUT", "/v1/contract"),
                   ("POST", "/v1/contract/draft"), ("GET", "/v1/alerts"), ("POST", "/v1/cases"), ("POST", "/v1/cases/{alert_id}/query"),
                   ("POST", "/v1/cases/{alert_id}/evidence"), ("GET", "/v1/cases/{alert_id}/dossier"), ("POST", "/v1/cases/{alert_id}/gates"),
@@ -469,7 +469,7 @@ class HttpTests(unittest.TestCase):
 
     def test_token(self):
         with serving(raw_box(), token="s3cret", public_url="https://box.example/") as server:
-            for path in ("/SKILL.md", "/v1/health"):
+            for path in ("/SKILL.md", "/references/connectors.md", "/references/examples.md", "/v1/health"):
                 self.assertEqual(ask(server, "GET", path, headers={"Host": "box.example"})[0], 200)
             spec = ask(server, "GET", "/openapi.json")[1]
             self.assertEqual(spec["servers"], [{"url": "https://box.example"}])

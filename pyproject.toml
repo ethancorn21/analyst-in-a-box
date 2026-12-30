@@ -13,5 +13,26 @@ dependencies = []
 anthropic = ["anthropic"]
 bedrock = ["boto3"]
 
+[project.scripts]
+analyst-in-a-box = "harness.__main__:main"
+soc-box = "harness.__main__:main"
+
 [tool.setuptools]
-packages = ["harness", "adapters"]
+packages = ["harness", "adapters", "harness._assets"]
+package-dir = {"harness._assets" = "."}
+include-package-data = false
+
+[tool.setuptools.package-data]
+"harness._assets" = [
+  "SKILL.md",
+  "docs/references/connectors.md",
+  "docs/references/examples.md",
+  "prompts/universal-analyst.md",
+  "prompts/evidence-investigator.md",
+  "prompts/dossier-judge.md",
+  "prompts/skeptic-verifier.md",
+  "prompts/delayed-audit.md",
+  "templates/adapter-contract.template.md",
+  "config/models.json",
+  "config/policy.yaml",
+]

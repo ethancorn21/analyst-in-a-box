@@ -8,7 +8,7 @@ import subprocess
 import time
 from datetime import datetime, timezone
 
-from . import __version__
+from . import __version__, assets
 from .clock import TimeSpecError, iso, parse_time, resolve, window_end
 from .frame import RESULT_CHARS, render, unframe
 from .models import BackendError, parse_reply, public_spec
@@ -298,6 +298,8 @@ def safe_investigate(alert, adapter, client, system, verifier, max_turns, window
 
 
 def git_commit(path):
+    if not assets.in_checkout():
+        return None
     try:
         out = subprocess.run(["git", "-C", path, "rev-parse", "--short", "HEAD"], capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.TimeoutExpired):
