@@ -218,7 +218,7 @@ TIERS = (
     ("what you run", (("__main__", "the commands", "you type"),)),
     ("ways to connect", (("mcp_server", "for agents", "with MCP"), ("http_server", "for agents", "with HTTP"))),
     ("the box", (("box_session", "one case, start", "to decision"),)),
-    ("pentest loop", (("purple", "pentest findings", "against logs"),)),
+    ("check and heal", (("purple", "pentest findings", "against logs"), ("heal", "proves a fix,", "keeps the undo"))),
     ("SOC missions", (("soc", "incidents, hunts,", "rules, plans"),)),
     ("world model", (("world", "your tools and", "what they allow"),)),
     ("ways to run", (("staged", "investigator", "and judge"), ("watch", "polls around", "the clock"), ("mutate", "makes new", "test alerts"))),

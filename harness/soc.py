@@ -9,12 +9,10 @@ from .clock import TimeSpecError, iso, parse_duration, parse_time
 from .dossier import FOUR_WAY_ALIASES, one_line
 from .gates import PLACEHOLDER, is_real, lowered, named_in_contract, scalars
 from .runner import strip_leaks
-from .schema import ORIGIN_DETAIL, SHARED_KEYS, strip_comments
+from .schema import GENERIC_ENTITIES, ORIGIN_DETAIL, SHARED_KEYS, strip_comments
 from .world import CONNECTOR_CATALOG, words_in
 
 ENTITY_KEYS = ("principal", "asset", "session", "origin", "resource", "target")
-GENERIC_ENTITIES = {"system", "root", "admin", "administrator", "guest", "anonymous", "localhost", "127.0.0.1", "::1", "0.0.0.0", "any", "all", "*", "undefined", "local service",
-                    "network service", "nt authority\\system", "multiple", "various"}
 SEVERITIES = ("informational", "low", "medium", "high", "critical")
 SEVERITY_ALIASES = {"info": "informational", "moderate": "medium", "med": "medium", "severe": "critical", "crit": "critical"}
 MIN_ENTITY_CHARS = 2
@@ -167,6 +165,7 @@ TELEMETRY_KINDS = {
     "endpoint": {"edr", "endpoint", "falcon", "sentinelone", "defender", "sysmon"},
     "cloud": {"cloudtrail", "guardduty", "aws", "azure", "gcp", "cloud"},
     "itsm": {"itsm", "ticket", "tickets", "servicenow", "jira"},
+    "code": {"github", "gitlab", "bitbucket", "git", "repo", "repos", "repository", "repositories", "cicd", "pipeline", "pipelines", "jenkins"},
 }
 CATEGORY_KINDS = {"idp": {"identity"}, "edr": {"endpoint"}, "cloud": {"cloud"}, "itsm": {"itsm"}}
 
@@ -212,6 +211,34 @@ HUNT_PLAYBOOKS = {entry["id"]: entry for entry in (
              ["List role grants, new keys, new MFA methods, services and scheduled tasks by {principal} and {target} over 30 days.", "Keep accounts with no activity in the 30 days before, or with several such changes inside one hour.",
               "Fetch each change whole and check {origin} against the baseline."],
              "A planned onboarding or deployment that a ticket names.", "The account was quiet, the changes come in a burst and no authorization names them.", ["T1078", "T1098", "T1136"]),
+    playbook("oauth_scope_creep", "Approved apps that gain access", "An app that was reviewed once now holds more permissions, or its token is used by someone else.",
+             ("identity", "saas"), ("principal", "target", "origin"), {"oauth", "scope", "permission", "permissions", "grant", "application", "app", "token"},
+             ["List every permission change on an existing app by {target} and {principal} over 90 days, and compare the scopes before and after with the ones that were approved.",
+              "Count each app's data access by {origin} over 30 days, and keep addresses that its vendor or owner never used before.",
+              "Fetch whole records of what the app read after the change or from the new {origin}: mail, files, code, customer data."],
+             "A ticket made before the change names the app and each new scope, and the app runs from its usual addresses.",
+             "New scopes reach mail, files or administration with no review, or the app reads sensitive data from an unapproved address.", ["T1098", "T1528", "T1550.001"]),
+    playbook("insider_departure_exfil", "Leavers who take data with them", "Someone who is leaving copies code or files out slowly enough to stay under every volume alert.",
+             ("saas", "code"), ("principal", "resource", "destination"), {"clone", "cloned", "download", "downloaded", "upload", "uploaded", "share", "shared", "link", "export", "exported", "archive"},
+             ["Get the leavers and their last days from HR or ticket records. For each {principal}, count the different {resource} values cloned or downloaded per day over 60 days, against their own earlier months and their team.",
+              "List uploads to personal cloud storage and new anonymous or public links by {principal} and {destination}.",
+              "Fetch those records whole, and check for any use of the account, its keys or its tokens after the last day."],
+             "A handover that the manager confirms in a ticket, to an internal destination.",
+             "The number of different repositories or folders grows as the last day comes closer, data goes to a personal or public place, or the account is used after the last day.", ["T1213.003", "T1567.002", "T1078"]),
+    playbook("ci_role_trust_and_cloud_pivot", "Pipelines that can reach production", "A role trusts more than the main branch, so any branch, fork or stolen token becomes production access.",
+             ("cloud", "code"), ("principal", "target", "origin"), {"assume", "assumed", "role", "trust", "policy", "federated", "oidc", "workflow", "pipeline", "token", "deploy"},
+             ["Read the trust policy of every role that a pipeline or an outside identity can assume. Flag wildcards, and any that do not name the exact repository and the main branch or a protected environment.",
+              "Count role assumptions by {principal}, {target} and {origin} over 30 days, and keep those from another branch, a fork, or an address that is not a build runner.",
+              "Fetch whole records of what each kept session did next: secrets read, new keys, new roles, data copied."],
+             "A reviewed release from the main branch, on a known runner, that a deployment record names.",
+             "A production role was assumed from a branch or an address outside the release process, whatever the session did next.", ["T1078.004", "T1098.003", "T1550.001"]),
+    playbook("tampered_or_silent_logging", "Logs that were turned off or went quiet", "An attacker blinds the defenders first, so the missing events are the evidence.",
+             ("cloud", "endpoint", "identity"), ("principal", "resource"), {"logging", "log", "logs", "audit", "trail", "sensor", "agent", "retention", "policy", "stop", "stopped", "disabled"},
+             ["List every change to audit or security logging by {principal} and {resource} over 90 days: trails stopped, storage access logs off, shorter retention, new exclusions, sensors removed.",
+              "Count events per source and per host for each day over 30 days: cloud audit, storage, VPN, identity, endpoint. Flag any that dropped to zero or far below normal.",
+              "For each gap, fetch the last events before it and search every other source for what the same accounts and hosts did during it."],
+             "A maintenance window that a ticket names, after which the events came back.",
+             "Logging was changed with no authorization, or a source went quiet while its host or account stayed active elsewhere.", ["T1562.008", "T1562.001"]),
 )}
 FIELD_LIKE = re.compile(r"[._@]|[a-z][A-Z]")
 DIALECT_LINE = re.compile(r"(?im)^\s*[-*]?\s*dialect:\s*(.+)$")

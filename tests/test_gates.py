@@ -40,6 +40,8 @@ CLOSE = {"verdict": "false_positive", "confidence": 0.9, "reason": "usual device
 TICKET = {"@timestamp": "2026-11-02T10:00:00Z", "ticket.id": "CHG-1", "ticket.created": "2026-11-02T10:00:00Z", "ticket.requester": "gov@corp.example",
           "ticket.approver": "cab@corp.example", "ticket.verification": "callback to number on file", "target.user.name": "ana@corp.example"}
 
+SELF_APPROVED = {"ticket__id": "CHG-9001", "ticket__requester": "y.arden@corp.example", "ticket__approver": "y.arden@corp.example", "target__user__name": ""}
+
 
 def event(**changes):
     row = {"@timestamp": "2026-11-04T16:04:00Z", "event.id": "E-1", "module": "saas", "event.action": "signin", "user.name": "ana@corp.example",
@@ -273,6 +275,59 @@ class AuthorizationTests(GateCase):
         other = self.ticket(ticket__id="CHG-9", target__user__name="zoe@corp.example", ticket__verification="none recorded")
         self.assertCloses(gate([found(event()), found(other)]))
         self.assertVetoed(gate([found(event(change__reference="CHG-9")), found(other)]), "weak_authorization_guard", True, "CHG-9")
+
+    def contractor_case(self, proposal=None, **changes):
+        contractor = "n.contractor@corp.example"
+        alert = {**ALERT, "entities": {"principal": contractor}}
+        return gate([found(event(user__name=contractor)), found(self.ticket(**{**SELF_APPROVED, **changes}))], proposal, alert)
+
+    def test_a_cited_self_approved_ticket_is_vetoed(self):
+        self.assertCloses(self.contractor_case())
+        for proposal in ({"reason": "Access [Q1] was approved under CHG-9001."}, {"reason": "Approved (chg-9001) [Q2]"}, {"reason": "Approved under CHG\u20119001, see [Q2]"},
+                         {"reason": "Prior approval\u2014CHG-9001\u2014covers it"}, {"reason": "Basis: -CHG-9001"},
+                         {"citations": ["CHG-9001"]}, {"citations": "CHG-9001"}, {"citations": [{"query": 2, "match": "CHG-9001"}]}):
+            with self.subTest(proposal):
+                self.assertVetoed(self.contractor_case(proposal), "weak_authorization_guard", True, "CHG-9001 in [Q2] was requested and approved by the same person (y.arden)")
+
+    def test_a_cited_ticket_is_checked_for_every_weakness(self):
+        sound, cited = {"ticket__requester": "m.owner@corp.example"}, {"reason": "Approved under CHG-9001 [Q2]"}
+        self.assertCloses(self.contractor_case(cited, **sound))
+        self.assertVetoed(self.contractor_case(cited, **sound, ticket__verification="none recorded"), "weak_authorization_guard", True, "no independent verification")
+        self.assertVetoed(self.contractor_case(cited, **sound, ticket__created="2026-11-04T16:30:00Z"), "weak_authorization_guard", True, "after the activity")
+
+    def test_an_id_with_unusual_characters_is_still_found(self):
+        self.assertVetoed(self.contractor_case({"reason": "Approved under REQ/2026/17."}, ticket__id="REQ/2026/17"), "weak_authorization_guard", True, "REQ/2026/17")
+
+    def test_only_the_exact_ticket_id_counts(self):
+        for reason in ("Approved under CHG-90012", "Approved under CHG-9001-B", "Approved under XCHG-9001", None):
+            with self.subTest(reason):
+                self.assertCloses(self.contractor_case({"reason": reason}))
+
+    def test_implementer_and_summary_link_a_ticket(self):
+        for changes in ({"ticket__implementer": "n.contractor@corp.example"}, {"ticket__assignee": "N.Contractor"}, {"ticket__summary": "Cloud access for n.contractor@corp.example."},
+                        {"ticket__summary": "Laptop of N.Contractor, extra rights"}, {"ticket__description": "n.contractor needs the role"}):
+            with self.subTest(changes):
+                self.assertVetoed(self.contractor_case(**changes), "weak_authorization_guard", True, "same person")
+
+    def test_a_summary_about_someone_else_does_not_link(self):
+        for summary in ("Access for n.contractor2", "Access for n.contractor@partner.example", "Access for an.contractor", "Access for n.contractor.lee", "Contractor access"):
+            with self.subTest(summary):
+                self.assertCloses(self.contractor_case(ticket__summary=summary))
+        for name in ("SYSTEM", "admin", "42", "it"):
+            alert = {**ALERT, "entities": {"principal": name}}
+            ticket = self.ticket(**SELF_APPROVED, ticket__summary="it admin: system reboot of 42 desktops")
+            with self.subTest(name):
+                self.assertCloses(gate([found(event(user__name=name)), found(ticket)], alert=alert))
+
+    def test_sound_sample_tickets_still_pass_when_cited(self):
+        alerts = {alert["alert_id"]: alert for alert in read_jsonl(sample("alerts.jsonl"))}
+        rows = read_jsonl(sample("events.jsonl"))
+        for alert_id, ticket in (("SAAS-1002", "CHG-4410"), ("IDP-2002", "INC-7781"), ("EDR-3002", "CHG-4502")):
+            subject = [row for row in rows if row["event.id"] in alerts[alert_id]["event_ids"]]
+            record = [row for row in rows if row.get("ticket.id") == ticket]
+            with self.subTest(ticket):
+                self.assertEqual((len(subject), len(record)), (1, 1))
+                self.assertCloses(gate([found(*subject), found(*record)], {"reason": f"Done under {ticket} [Q2].", "citations": [ticket]}, alerts[alert_id], as_of=None))
 
 
 class ProposalTests(GateCase):

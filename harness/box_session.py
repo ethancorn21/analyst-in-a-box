@@ -2,10 +2,11 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import threading
 from collections import OrderedDict
 
-from . import __version__, probe, purple, soc, watch
+from . import __version__, heal, probe, purple, soc, watch
 from .adapter import AdapterError, SIEMAdapter
 from .audit import sampled
 from .clock import iso, parse_duration, parse_time
@@ -155,19 +156,22 @@ class OpenCase:
 
 class AnalystBox:
     def __init__(self, contract="", adapter=None, make_verifier=default_verifier, make_bench=None, alert_source=None, window="now", state_dir=None,
-                 on_decision=None, audit_rate=0.20, audit_delay="6h", audit_seed=7, note=None):
+                 on_decision=None, audit_rate=0.20, audit_delay="6h", audit_seed=7, note=None, max_autonomy_tier=None):
         if window.strip().lower() != "now":
             parse_duration(window)
         if not 0 <= audit_rate <= 1:
             raise BoxError("audit_rate must be between 0 and 1")
+        if max_autonomy_tier is not None and (isinstance(max_autonomy_tier, bool) or max_autonomy_tier not in (0, 1, 2)):
+            raise BoxError("max_autonomy_tier must be 0, 1 or 2")
         self.adapter, self.make_verifier, self.make_bench, self.alert_source = adapter, make_verifier, make_bench, alert_source
-        self.window, self.on_decision, self.note = window, on_decision, note or (lambda message: None)
+        self.window, self.on_decision, self.note, self.max_autonomy_tier = window, on_decision, note or (lambda message: None), max_autonomy_tier
         self.audit_rate, self.audit_delay, self.audit_seed = audit_rate, parse_duration(audit_delay), audit_seed
         self.lock = threading.RLock()
         self.cases, self.decided, self.in_flight = OrderedDict(), {}, set()
         self.contract, self.verifier, self.bench = "", None, None
         self.apply_contract(contract or "")
         self.world, self.soc_records = WorldModel(state_dir), {name: OrderedDict() for name in SOC_KEYS}
+        self.ledger = heal.HealLedger(state_dir)
         self.state = watch.State(state_dir) if state_dir else None
         if self.state:
             self.restore()
@@ -200,7 +204,8 @@ class AnalystBox:
                     "open_cases": [key for key, opened in self.cases.items() if opened.decided is None], "decided": len(self.decided),
                     "soc": {"detected_stack": self.world.detected_stack, "connected_stack": self.world.connected_stack, "autonomy_tier": self.world.autonomy_tier,
                             "permission_posture": self.world.permission_audit["posture"], "hunts": len(self.soc_records[HUNTS]),
-                            "detections": len(self.soc_records[DETECTIONS]), "response_plans": len(self.soc_records[PLANS]), "purple_findings": len(self.soc_records[PURPLE])},
+                            "detections": len(self.soc_records[DETECTIONS]), "response_plans": len(self.soc_records[PLANS]), "purple_findings": len(self.soc_records[PURPLE]),
+                            "heals": len(self.ledger.heals)},
                     "state_dir": self.state.folder if self.state else None, "warnings": self.warnings()}
 
     def instructions(self):
@@ -463,9 +468,13 @@ class AnalystBox:
     def update_world_model(self, **changes):
         with input_errors(), self.lock:
             before = self.world.autonomy_tier
+            requested = changes.get("autonomy_tier")
+            if self.max_autonomy_tier is not None and requested is not None and not isinstance(requested, bool) and requested > self.max_autonomy_tier:
+                raise BoxError(f"autonomy_tier {requested} exceeds the operator-set --max-autonomy-tier ceiling ({self.max_autonomy_tier})")
             self.world.update(**changes)
             raised = self.world.autonomy_tier > before
-            return {**self.get_world_model(), "notice": "The autonomy tier was raised. Only the operator may decide that: confirm it with them now." if raised else None}
+            return {**self.get_world_model(), "notice": "The autonomy tier was raised. Only the operator may decide that: confirm it with them now. "
+                    "Tier 1 lets you apply gated heals to our own detections, logging and permissions without a person. Tier 2 adds reversible micro-containment." if raised else None}
 
     def correlate_incidents(self, alerts=None, window="4h"):
         with input_errors():
@@ -523,6 +532,50 @@ class AnalystBox:
             if self.world.autonomy_tier < 2:
                 plan["warnings"].append(f"The autonomy tier is {self.world.autonomy_tier}: draft containment only because the operator asked for it.")
             return self.keep(PLANS, plan)
+
+    def backtest_detection(self, **given):
+        with input_errors():
+            proof = heal.backtest_detection(**given)
+            with self.lock:
+                return self.ledger.record_backtest(proof)
+
+    def confirmed_by_triage(self, evidence_refs):
+        named = {word for ref in evidence_refs or [] if isinstance(ref, str) for word in (ref.strip(), *re.split(r"[\s,;()\[\]]+", ref))}
+        actions = {word: self.decided[word] for word in named if word in self.decided}
+        if actions and "escalate_tp" not in actions.values():
+            raise Conflict(f"{', '.join(sorted(actions))} was decided {', '.join(sorted(set(actions.values())))}, not escalate_tp: a person must reopen it before containment")
+        return bool(actions)
+
+    def protected_target(self, target):
+        named = str(target).strip().lower()
+        for field, label in (("crown_jewels", "a crown jewel"), ("known_automation", "known automation")):
+            if named and any(named in value.lower() for value in getattr(self.world, field)):
+                yield f"This target is listed as {label}: its owner must agree first."
+
+    def plan_heal(self, kind, target, rationale, action_payload=None, backtest=None, evidence_refs=None, rollback=None):
+        with input_errors(), self.lock:
+            holds, warnings = [], []
+            if kind == heal.CONTAIN:
+                if not self.confirmed_by_triage(evidence_refs):
+                    warnings.append("No escalate_tp decision is recorded in this box for the cited evidence: the threat is the caller's claim.")
+                holds += self.protected_target(target)
+            if kind == heal.DEPLOY and backtest is not None:
+                issued = self.ledger.issued_proof(backtest)
+                holds += [] if issued else ["This box did not run the backtest: run backtest_detection here, or a person must check the proof."]
+                backtest = issued or backtest
+            record = heal.plan_heal(kind, target, rationale, action_payload, backtest, evidence_refs, rollback, self.world.autonomy_tier, holds)
+            return self.ledger.record({**record, "warnings": warnings})
+
+    def verify_heal(self, heal_id, post_check):
+        with input_errors(), self.lock:
+            record = self.ledger.get(heal_id)
+            if record is None:
+                raise NotFound(f"no heal {str(heal_id)[:60]!r}: use the heal_id that plan_heal returned")
+            return self.ledger.record(heal.verify_heal(record, post_check))
+
+    def heal_summary(self):
+        with self.lock:
+            return self.ledger.summary()
 
     def attempt(self, label, action):
         try:
@@ -608,7 +661,8 @@ WORLD_FIELDS = {
     "known_good": {"type": "array", "description": "Verified recurring benign patterns. Never a reason to skip evidence.", "items": {
         "type": "object", "required": ["pattern", "evidence"], "additionalProperties": False, "properties": {
             "pattern": text("What recurs."), "evidence": text("The ticket, change or rows that prove it."), "approved_by": text("Who confirmed it."), "review_by": text("When to check it again.")}}},
-    "autonomy_tier": {"type": "integer", "enum": [0, 1, 2], "description": "0 advisory, 1 gated auto-close, 2 gated containment drafts. Only the operator may raise it."},
+    "autonomy_tier": {"type": "integer", "enum": [0, 1, 2], "description": "0 advisory: every heal waits for a person. 1 gated auto-close and gated "
+                      "heals of our own detections, logging and permissions. 2 also reversible micro-containment and containment drafts. Only the operator may raise it."},
     "connected_stack": text_items(f"Platforms with working read-only access. {PLATFORM_IDS}"), "detected_stack": text_items(f"Platforms that exist here. {PLATFORM_IDS}"),
 }
 FINDING = {"type": "object", "description": "One finding from an authorized pentest or attack simulation.", "required": ["finding_id", "time_start", "entities"], "additionalProperties": True,
@@ -620,6 +674,14 @@ FINDING = {"type": "object", "description": "One finding from an authorized pent
 EVIDENCE = {"type": "array", "description": "Searches you ran for this finding, failed ones included. Default: the box searches when a SIEM is connected.", "items": {
     "type": "object", "additionalProperties": True, "properties": {
         "query": QUERY, "rows": object_list("Every row returned, unedited."), "error": text("The error, when the search failed."), "truncated": flag("True when more rows matched.")}}}
+HEAL_KIND = text(f"{', '.join(heal.AUTO_APPLY_TIER)}.")
+HEAL_PAYLOAD = open_object("Exactly what will be applied. detection_deploy: rule_query, and group_by, distinct_field and threshold when the backtest used them. telemetry_enable: action and settings. permission_tighten: action and scope. "
+                           f"micro_contain: action, one of {', '.join(heal.CONTAIN_ACTIONS)}. Never a credential.")
+POST_CHECK = {"type": "object", "description": "What the retest showed, or rolled_back true after the change was undone.", "additionalProperties": True, "properties": {
+    "retest_passed": flag("True only when the retest showed that the gap is closed or the threat has stopped."),
+    "before_state": {"description": "The state before the change, such as LOGGED_NOT_DETECTED or the old policy."},
+    "after_state": {"description": "The state the retest showed, such as DETECTED_AND_CAUGHT."},
+    "approved_by": text("Who approved it. Required when the heal was pending_approval."), "rolled_back": flag("True after the rollback steps were done."), "notes": text("Rows or records that show it.")}}
 DECISIONS = object_list("Triage results: alert_id and action. Default: the decisions made in this box.")
 
 
@@ -688,6 +750,26 @@ OPERATIONS = {operation.name: operation for operation in (
               {"alert_or_incident": open_object("The alert or incident, with its entities."), "verdict": text("escalate_tp or malicious."),
                "actions": object_list(f"Steps: action ({', '.join(soc.RESPONSE_ACTIONS)}) and target.")}, ("alert_or_incident", "verdict", "actions"),
               lambda box, **given: box.draft_response_plan(**given), False),
+    Operation("backtest_detection", "Run a candidate rule on attack rows and benign rows. Returns how many of each it matched and whether it may be deployed. A rule that writes, misses the attack or is too noisy fails.",
+              {"rule_query": text("The rule in the replay query language: field=value filters, in(), wildcards, and one groupBy(field) | _count>N for a threshold. Leave groupBy out when you pass group_by."),
+               "attack_rows": object_list("Whole raw events of the attack that the rule must catch."), "benign_rows": object_list("Whole raw events from ordinary days on the same source."),
+               "max_fp_rate": {"type": "number", "description": "Largest share of benign rows, or of benign groups, it may match. Default 0.02. Above 0.02 a person must approve."},
+               "group_by": {"description": "For a rule that counts per entity: the field to count per, or a list of fields. Then rule_query holds filters only, and the results count groups instead of rows.",
+                            "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
+               "distinct_field": text("With group_by: count the different values of this field in each group instead of its rows, for example a service name or a repository."),
+               "threshold": {"type": "integer", "description": "With group_by: the smallest count that makes a group a hit. Default 1."}},
+              ("rule_query", "attack_rows", "benign_rows"), lambda box, **given: box.backtest_detection(**given), False),
+    Operation("plan_heal", "Check one planned fix of our own defenses, or one reversible containment, against the safety gates and record it. Returns blocked, pending_approval or ready_to_apply. "
+              "The box never applies it: act only on ready_to_apply.",
+              {"kind": HEAL_KIND, "target": text("The one exact rule, log source, scope, session, app, mail rule, key, role, task, host, credential, MFA factor, payment or share."), "rationale": text("The gap or threat it closes, with its finding or alert."),
+               "action_payload": HEAL_PAYLOAD, "backtest": open_object("For detection_deploy: the result of backtest_detection, or only its backtest_id."),
+               "evidence_refs": text_items("Alerts, incidents or [Q#] that show the threat. Required for micro_contain."),
+               "rollback": {"description": "Exact steps that undo it, as text, a list or an object. Required for telemetry_enable and micro_contain.",
+                            "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}, {"type": "object", "properties": {}, "additionalProperties": True}]}},
+              ("kind", "target", "rationale"), lambda box, **given: box.plan_heal(**given), False),
+    Operation("verify_heal", "Record the retest after a heal was applied. A failed retest returns rollback_required with the exact steps. Also records a finished rollback.",
+              {"heal_id": text("The heal_id from plan_heal."), "post_check": POST_CHECK}, ("heal_id", "post_check"), lambda box, **given: box.verify_heal(**given), False),
+    Operation("heal_summary", "Read the healing ledger: every planned, blocked, verified and rolled-back heal, the counts, and the healing report.", {}, (), lambda box: box.heal_summary()),
     Operation("auto_triage", "Let the box's own model investigate and decide one alert end to end.", {"alert": ALERT, "alert_id": ALERT_ID}, (),
               lambda box, **given: box.auto_triage(**given), False),
 )}

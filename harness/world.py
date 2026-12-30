@@ -23,8 +23,9 @@ CATEGORIES = {
     "pentest_bas": "Pentest and attack simulation",
 }
 TELEMETRY = ("siem", "edr", "idp", "cloud")
-AUTONOMY = {0: "advisory: every decision goes to a person", 1: "gated_auto_close: a close stands only when every gate passes",
-            2: "gated_containment_drafts: may also draft containment plans, which a person approves and runs"}
+AUTONOMY = {0: "advisory: every decision and heal waits for a person",
+            1: "gated_auto_close: closes and defensive heals (detections, logging, permissions) may proceed when all gates pass",
+            2: "gated_containment: also allows reversible micro-containment when every gate and rollback check passes"}
 SECRET_STEP = "Keep the credential in a secrets manager or an environment variable. Never paste it into chat, a prompt or a file in a repository."
 ROLE_STEP = "Create a separate read-only identity for the agent. Do not reuse a person's or an administrator's account."
 PROVE_STEP = "Run one bounded search to prove that it reads, and check that a write is refused."
@@ -526,7 +527,7 @@ class WorldModel:
         missing = [CATEGORIES[name].lower() for name in ("siem", "idp", "itsm", "pentest_bas") if name not in self.categories(self.detected_stack)]
         if missing:
             ask("missing_sources", f"I found no sign of: {', '.join(missing)}. Do you have them, under a name I would not recognise?", "What is not logged cannot be hunted or proven safe.")
-        ask("autonomy", f"The autonomy tier is {self.autonomy_tier} ({AUTONOMY[self.autonomy_tier]}). Is that right?", "Only you can raise it. No tier lets the agent change production by itself.")
+        ask("autonomy", f"The autonomy tier is {self.autonomy_tier} ({AUTONOMY[self.autonomy_tier]}). Is that right?", "Only you can raise it; start at 0 until closes and heals are measured.")
         return asked
 
     def mission_state(self, mission, connected):
@@ -570,7 +571,7 @@ class WorldModel:
         for name, label in (("org_domains", "Own domains"), ("approved_partners", "Approved partners"), ("corporate_egress", "Corporate egress"),
                             ("known_automation", "Known automation"), ("crown_jewels", "Crown jewels")):
             lines.append(f"- {label}: {cell(', '.join(getattr(self, name))) or 'not stated: ask the operator'}")
-        lines += ["", "## Autonomy", "", f"- Tier {self.autonomy_tier}, {AUTONOMY[self.autonomy_tier]}", "- Every tier: searches are read-only, and a person approves and runs every change.", "",
+        lines += ["", "## Autonomy", "", f"- Tier {self.autonomy_tier}, {AUTONOMY[self.autonomy_tier]}", "- Searches are always read-only, destructive actions are always blocked, and only the operator may raise the tier.", "",
                   "## Permission posture", "", f"- Posture: {audit['posture']}"]
         lines += [f"- Remove {item['kind']} `{cell(item['name'])}`: {cell(item['reason'])}" for item in audit["over_provisioned"]]
         lines += [f"- Not connected: {item['name']}. Minimal access: {', '.join(item['minimal_scopes'])}." for item in audit["under_provisioned"]]

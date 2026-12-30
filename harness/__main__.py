@@ -9,9 +9,9 @@ import sys
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
-from . import __version__, audit, mutate, probe, purple, scorer, watch
+from . import __version__, audit, heal, mutate, probe, purple, scorer, watch
 from .adapter import AdapterError, load_adapter
-from .box_session import MIN_CONFIDENCE, AnalystBox, gate_payload
+from .box_session import MIN_CONFIDENCE, OPERATIONS, AnalystBox, gate_payload
 from .clock import iso, parse_duration, parse_time
 from .gates import GateConfigError, evaluate_gates, gates_config
 from .http_server import BoxServer
@@ -758,7 +758,7 @@ def run_box(args, serve):
     on_decision = (lambda decision: run_hook(args.on_decision, decision)) if args.on_decision else None
     with watch.State(args.state_dir).locked() if args.state_dir else contextlib.nullcontext():
         box = AnalystBox(contract, adapter, lambda text: build_verifier(args, spec, text)[0], make_bench, source, args.window, args.state_dir,
-                         on_decision, args.audit_rate, args.audit_delay, note=note)
+                         on_decision, args.audit_rate, args.audit_delay, note=note, max_autonomy_tier=args.max_autonomy_tier)
         if args.state_dir:
             open_trace(args.state_dir, {**(box.bench.meta if box.bench else {"engine": "box", "model": {"name": "external-agent"}}), "live": True,
                                         "harness_version": __version__, "started": iso(datetime.now(timezone.utc)), "adapter_spec": args.adapter,
@@ -871,6 +871,46 @@ def cmd_soc_purple(args):
         folder = box.world.state_dir
     lines = [summary["markdown"].rstrip()] + [f"note: {item['finding_id']}: {text}" for item in assessed for text in item["notes"]]
     return print_result(args, {"assessments": assessed, "summary": summary}, lines + ["", f"Written to {os.path.join(folder, purple.PURPLE_DOC)}"])
+
+
+def read_object(path):
+    found = json_or_none(sys.stdin.read() if path == "-" else read_optional(path))
+    if not isinstance(found, dict):
+        raise UsageError(f"{path}: expected one JSON object")
+    return found
+
+
+def proof_lines(proof):
+    unit = heal.unit_of(proof)
+    return [f"Backtest {proof['backtest_id']}: {'passed' if proof['passed'] else 'FAILED'}", f"  attack {unit} matched: {proof['attack_hits']} of {proof['attack_total']}",
+            f"  benign {unit} matched: {proof['benign_hits']} of {proof['benign_total']} (limit {proof['max_fp_rate']:.1%})",
+            *(f"  failed: {reason}" for reason in proof["reasons"]), *(f"  note: {warning}" for warning in proof["warnings"])]
+
+
+def heal_lines(record):
+    return [f"{record['heal_id']} [{record['status']}] {record['kind']}: {record['target']}", *(f"  blocked: {reason}" for reason in record["reasons"]),
+            *(f"  waiting: {reason}" for reason in record["held_because"] if record["status"] == heal.PENDING), f"  next: {record['next']}"]
+
+
+def cmd_soc_heal(args):
+    if [args.backtest, args.plan, args.verify].count("-") > 1:
+        raise UsageError("only one input can be read from stdin")
+    wanted = [(name, read_object(path)) for name, path in (("backtest_detection", args.backtest), ("plan_heal", args.plan), ("verify_heal", args.verify)) if path]
+    results, lines = {}, []
+    with soc_box((args.state_dir or SOC_DIR) if wanted else existing_state(args)) as box:
+        for name, given in wanted:
+            if name == "plan_heal" and "backtest_detection" in results and given.get("kind") == heal.DEPLOY:
+                given.setdefault("backtest", results["backtest_detection"])
+            results[name] = OPERATIONS[name].call(box, given)
+            lines += proof_lines(results[name]) if name == "backtest_detection" else heal_lines(results[name])
+        if args.summary or not wanted:
+            results["summary"] = box.heal_summary()
+            lines.append(results["summary"]["markdown"].rstrip())
+        folder = box.world.state_dir
+    lines += ["", f"Written to {os.path.join(folder, heal.HEAL_DOC)}"] if results.keys() & {"plan_heal", "verify_heal"} else []
+    print_result(args, results, lines)
+    refused = any(record.get("status") in (heal.BLOCKED, heal.PENDING, heal.ROLLBACK_REQUIRED) for record in results.values())
+    return 1 if refused or not results.get("backtest_detection", {"passed": True})["passed"] else 0
 
 
 def cmd_validate(args):
@@ -1178,6 +1218,7 @@ def build_parser():
         p.add_argument("--on-decision", help="shell command run once per decision, with the Decision JSON on stdin")
         p.add_argument("--audit-rate", type=float, default=audit.DEFAULT_RATE, help="fraction of auto-closes marked for a delayed audit (default 0.20)")
         p.add_argument("--audit-delay", default=audit.DEFAULT_DELAY, help="audit clock = triage clock + this (default 6h)")
+        p.add_argument("--max-autonomy-tier", type=int, choices=(0, 1, 2), help="hard ceiling on autonomy_tier that agents cannot raise above (0, 1 or 2)")
 
     p = sub.add_parser("mcp", help="serve the box to an MCP client over stdio (--verify gated and a 0.80 confidence floor by default)")
     box_server(p)
@@ -1191,7 +1232,7 @@ def build_parser():
     p.add_argument("--public-url", help="the URL clients use, for the OpenAPI servers entry, when behind a proxy or tunnel")
     p.set_defaults(func=cmd_serve)
 
-    actions = sub.add_parser("soc", help="run the proactive SOC jobs: discover, correlate, hunts, purple").add_subparsers(dest="soc_action", required=True)
+    actions = sub.add_parser("soc", help="run the proactive SOC jobs: discover, correlate, hunts, purple, heal").add_subparsers(dest="soc_action", required=True)
 
     def soc_action(name, func, help_text, state_help):
         p = actions.add_parser(name, help=help_text)
@@ -1222,6 +1263,12 @@ def build_parser():
     p.add_argument("--adapter", help=f"search the SIEM for each finding. {ADAPTER_HELP}")
     p.add_argument("--adapter-opt", action="append", help="key=value passed to the adapter constructor (repeatable)")
     p.add_argument("--contract", help="default config/adapter_contract.md, then .soc-box/adapter-contract.md, when one exists")
+
+    p = soc_action("heal", cmd_soc_heal, "backtest a rule, plan a heal through the safety gates, record its retest, or print the healing report; exit 0 only when nothing is refused or waiting for a person", writes)
+    p.add_argument("--backtest", help="JSON object with rule_query, attack_rows, benign_rows and optionally max_fp_rate, group_by, distinct_field and threshold, or - for stdin")
+    p.add_argument("--plan", help="JSON object with kind, target, rationale, action_payload, evidence_refs and rollback; with --backtest it uses that result as its proof")
+    p.add_argument("--verify", help="JSON object with heal_id and post_check (before_state, after_state, retest_passed, approved_by, rolled_back)")
+    p.add_argument("--summary", action="store_true", help="print the healing report (default when no file is given)")
 
     p = sub.add_parser("watch", help="poll for new alerts around the clock, triage each once, and run due delayed audits")
     source = p.add_mutually_exclusive_group(required=True)

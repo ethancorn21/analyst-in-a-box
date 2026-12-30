@@ -5,7 +5,7 @@
 | Your task | Do this |
 |---|---|
 | Act as the SOC now: discover, triage, hunt, tune, plan, with the tools you already have | read [`SKILL.md`](SKILL.md) and follow it; you do not need the rest of this file |
-| Let software do the discovery, permission audit, hunts and purple-team scoring | [SOC operations](#soc-operations) below |
+| Let software do the discovery, permission audit, hunts, purple-team scoring and gated self-healing | [SOC operations](#soc-operations) below |
 | Let software check your closes, or serve other agents | [Instant gated triage](#instant-gated-triage) below |
 | Set up unattended triage for an organization | both phases below, in order |
 
@@ -53,6 +53,10 @@ flowchart LR
     C --> S["start_case to submit_verdict"]
     H -->|"a hit"| S
     S -->|escalate_tp| X["draft_response_plan: a person approves"]
+    R --> B["backtest_detection"]
+    B --> L["plan_heal: safety gates and autonomy tier"]
+    S -->|"reversible containment"| L
+    L -->|"ready_to_apply, or approved"| V["You apply it, retest, verify_heal"]
 ```
 
 | MCP tool | HTTP route | Command line |
@@ -65,13 +69,20 @@ flowchart LR
 | `assess_purple_finding`, `purple_summary` | `POST /v1/soc/purple/assess`, `GET /v1/soc/purple/summary` | `python3 -m harness soc purple --findings <file>` |
 | `draft_detection` | `POST /v1/soc/detections` | |
 | `draft_response_plan` | `POST /v1/soc/response-plans` | |
+| `backtest_detection` | `POST /v1/soc/heal/backtest` | `python3 -m harness soc heal --backtest <file>` |
+| `plan_heal` | `POST /v1/soc/heal/plan` | `python3 -m harness soc heal --plan <file>` (with `--backtest`, it uses that proof) |
+| `verify_heal` | `POST /v1/soc/heal/verify` | `python3 -m harness soc heal --verify <file>` |
+| `heal_summary` | `GET /v1/soc/heal/summary` | `python3 -m harness soc heal --summary` |
 
 - **Pass full tool definitions** (name, description, annotations) to `soc_discover`. The box cannot see your other tools. Send environment variable **names** only; the box drops anything after `=`.
 - **Connected means a tool is attached for it**, or the operator said so. A variable or a signal only shows that a platform exists.
-- **Only record what the operator confirmed** with `update_world_model`. The box stores the autonomy tier but does not act on it: the gates and the approval step apply at every tier. The gates read own domains from the adapter contract, so set them there too.
+- **Only record what the operator confirmed** with `update_world_model`. The autonomy tier decides which heals come back as `ready_to_apply`; the close gates and the approval of response plans apply at every tier. The box cannot tell who raised the tier, so never raise it without the operator's own words. The gates read own domains from the adapter contract, so set them there too.
 - **Purple-team findings must come from an authorized test that has finished.** Pass every search, failed ones included. With no working search the status is `NOT_ASSESSED`, which is left out of the rates it cannot answer: a failed search proves nothing. The same happens when a row or alert holds the entity in another spelling (`CORP\jsmith` for `jsmith`): add that spelling and assess again.
-- **Nothing here acts.** Rules stay drafts, and every response plan has `approval_required: true`.
-- With `--state-dir`, the box keeps `world-model.json`, `hunts.jsonl`, `detections.jsonl`, `response_plans.jsonl` and `purple.jsonl`, and writes `world-model.md`, `coverage-map.md`, `known-good.md` and `purple-team.md` for other agents to read. They describe your weak spots: keep them private.
+- **The box itself never acts.** Rules stay drafts, every response plan has `approval_required: true`, and `ready_to_apply` is a permission for you, not something the box runs.
+- **Heals follow one path**: backtest or dry run, `plan_heal`, apply, retest, `verify_heal`. Act only on `ready_to_apply`, or on `pending_approval` after a named person approved. Tier 1 allows `detection_deploy`, `telemetry_enable` and `permission_tighten`; tier 2 adds `micro_contain`. A proof this box did not produce, a rule over 2% noise or tested on fewer than 50 benign rows (or groups, for a rule with `group_by`), a payload that mentions deletion, a translated `native_query` or a crown-jewel target always waits for a person.
+- **On `rollback_required`, undo it at once** with the steps in the record, then call `verify_heal` with `rolled_back: true`. `soc heal` exits 0 only when you may go on: 1 when a backtest fails, a plan is blocked or waits for a person, or a rollback is due, and 2 on bad input.
+- **Two sample files.** `backtest.json`: `{"rule_query": "event.action=inbox_rule_created", "attack_rows": [...], "benign_rows": [...]}`, and for a rule that counts per entity also `"group_by": "user.name", "distinct_field": "service.name", "threshold": 4`. `plan.json`: `{"kind": "detection_deploy", "target": "<rule name>", "rationale": "<finding it closes>"}`.
+- With `--state-dir`, the box keeps `world-model.json`, `hunts.jsonl`, `detections.jsonl`, `response_plans.jsonl`, `purple.jsonl`, `backtests.jsonl` and `healing-log.jsonl`, and writes `world-model.md`, `coverage-map.md`, `known-good.md`, `purple-team.md` and `healing-report.md` for other agents to read. They describe your weak spots: keep them private.
 
 # Unattended triage in two phases
 

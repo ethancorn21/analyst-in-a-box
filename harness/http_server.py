@@ -33,9 +33,9 @@ class HttpError(Exception):
 
 
 class Route:
-    def __init__(self, method, path, name, summary, run, schema=None, media=JSON_TYPE, public=False):
+    def __init__(self, method, path, name, summary, run, schema=None, media=JSON_TYPE, public=False, listed=True):
         self.method, self.path, self.name, self.summary, self.run = method, path, name, summary, run
-        self.schema, self.media, self.public = schema, media, public
+        self.schema, self.media, self.public, self.listed = schema, media, public, listed
         self.pattern = re.compile(re.sub(r"\{(\w+)\}", r"(?P<\1>[^/]+)", path))
 
 
@@ -63,9 +63,10 @@ DRAFT_BODY = {**OPERATIONS["configure_contract"].schema, "properties": {
     key: value for key, value in OPERATIONS["configure_contract"].schema["properties"].items() if key != "contract"}}
 GATE_BODY = {"type": "object", "properties": GATE_FIELDS, "required": ["alert", "queries", "proposal"], "additionalProperties": False}
 ROUTES = (
-    Route("GET", "/", "getHome", "The operating procedure for an AI agent (SKILL.md).", lambda server, body, path: server.box.instructions(), media=MARKDOWN, public=True),
+    Route("GET", "/", "getHome", "The operating procedure for an AI agent (SKILL.md).", lambda server, body, path: server.box.instructions(), media=MARKDOWN, public=True,
+          listed=False),
     Route("GET", "/SKILL.md", "getSkill", "The operating procedure for an AI agent.", lambda server, body, path: server.box.instructions(), media=MARKDOWN, public=True),
-    Route("GET", "/openapi.json", "getOpenapi", "This API as an OpenAPI 3.1 document.", lambda server, body, path: openapi(server, path["base"]), public=True),
+    Route("GET", "/openapi.json", "getOpenapi", "This API as an OpenAPI 3.1 document.", lambda server, body, path: openapi(server, path["base"]), public=True, listed=False),
     Route("GET", "/v1/health", "getHealth", "Liveness check.", lambda server, body, path: {"ok": True, "name": "analyst-in-a-box", "version": __version__}, public=True),
     Route("GET", "/v1/status", "getStatus", OPERATIONS["box_status"].summary, operation("box_status")),
     Route("GET", "/v1/contract", "getContract", "Read the adapter contract.", lambda server, body, path: server.box.get_contract()),
@@ -88,7 +89,9 @@ ROUTES = (
         ("POST", "/v1/soc/correlate", "correlateIncidents", "correlate_incidents"), ("POST", "/v1/soc/hunts/plan", "planHunts", "plan_hunts"),
         ("POST", "/v1/soc/hunts", "recordHunt", "record_hunt"), ("POST", "/v1/soc/purple/assess", "assessPurpleFinding", "assess_purple_finding"),
         ("GET", "/v1/soc/purple/summary", "getPurpleSummary", "purple_summary"), ("POST", "/v1/soc/detections", "draftDetection", "draft_detection"),
-        ("POST", "/v1/soc/response-plans", "draftResponsePlan", "draft_response_plan"))),
+        ("POST", "/v1/soc/response-plans", "draftResponsePlan", "draft_response_plan"),
+        ("POST", "/v1/soc/heal/backtest", "backtestDetection", "backtest_detection"), ("POST", "/v1/soc/heal/plan", "planHeal", "plan_heal"),
+        ("POST", "/v1/soc/heal/verify", "verifyHeal", "verify_heal"), ("GET", "/v1/soc/heal/summary", "getHealSummary", "heal_summary"))),
 )
 OWN_TOOLS.update((route.name, route.summary) for route in ROUTES)
 ERROR_SCHEMA = {"type": "object", "properties": {"error": {"type": "string"}}, "required": ["error"]}
@@ -111,15 +114,16 @@ def described(route, secured):
 
 def openapi(server, base):
     paths = {}
-    for route in ROUTES:
+    for route in (route for route in ROUTES if route.listed):
         paths.setdefault(route.path, {})[route.method.lower()] = described(route, bool(server.token))
     components = {"schemas": {"Error": ERROR_SCHEMA}}
     if server.token:
         components["securitySchemes"] = {"bearer": {"type": "http", "scheme": "bearer"}}
     return {"openapi": "3.1.0", "info": {"title": "Analyst in a Box", "version": __version__, "description": (
-        "A defensive SOC for any AI agent: discovery and permission audit (socDiscover first), incident correlation, hunts, detections, purple-team checks and response drafts, "
+        "A defensive SOC for any AI agent: discovery and permission audit (socDiscover first), incident correlation, hunts, detections, purple-team checks, response drafts and gated self-healing, "
         "with software-enforced close gates. Per alert: startCase, then querySiem or recordEvidence, evaluateGates, submitVerdict. "
-        f"Act only on the returned action. {UNTRUSTED}")}, "servers": [{"url": base}], "paths": paths, "components": components}
+        "To fix a gap: backtestDetection for a rule, planHeal, apply only what is ready_to_apply, verifyHeal. "
+        f"Act only on the returned action or status. {UNTRUSTED}")}, "servers": [{"url": base}], "paths": paths, "components": components}
 
 
 def host_name(header):

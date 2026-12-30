@@ -12,7 +12,8 @@ from harness.box_session import OPERATIONS, AnalystBox, BoxError, Conflict
 from harness.http_server import ROUTES
 from harness.mcp_server import McpServer
 from harness.purple import CAUGHT, MISSED, NOT_ASSESSED, STATUSES, UNDETECTED, UNLOGGED, PurpleError, assess_finding, gather_evidence, purple_summary, render_purple
-from harness.soc import HUNT_PLAYBOOKS, RESPONSE_ACTIONS, SocError, correlate_incidents, draft_detection, draft_response_plan, plan_hunts, record_hunt
+from harness.soc import (HUNT_PLAYBOOKS, RESPONSE_ACTIONS, TELEMETRY_KINDS, SocError, correlate_incidents, draft_detection, draft_response_plan, plan_hunts, record_hunt,
+                         techniques_in)
 from harness.world import CATEGORIES, CONNECTOR_CATALOG, MISSIONS, WorldError, WorldModel, audit_permissions, connectors_in, write_word_in_scope
 from tests import test_box_mcp_http
 from tests.test_box_mcp_http import ALERTS, CLOSE, CONTRACT, ROOT, SAMPLE, TOOLS, ask, call, connected_box, raw_box, recorded, rpc, serving
@@ -270,9 +271,27 @@ class HuntTests(unittest.TestCase):
     def test_missing_telemetry_is_a_blind_spot(self):
         only_idp = "\n".join(line for line in CONTRACT.splitlines() if not re.match(r"\| (endpoint_edr|email|crowdstrike_cloud_saas|itsm) ", line))
         plan = plan_hunts(only_idp)
-        self.assertEqual(set(plan["blind_spots"]), {"encoded_lotl_execution", "hidden_mail_rules", "lookalike_external_egress"})
+        self.assertEqual(set(plan["blind_spots"]), {"encoded_lotl_execution", "hidden_mail_rules", "lookalike_external_egress", "insider_departure_exfil", "ci_role_trust_and_cloud_pivot"})
         self.assertIn("endpoint", next(hunt for hunt in plan["hunts"] if hunt["hunt_id"] == "encoded_lotl_execution")["blind_spot_reasons"][0])
         self.assertEqual(set(plan_hunts()["blind_spots"]), set(HUNT_PLAYBOOKS))
+
+    def test_every_playbook_names_only_the_keys_and_telemetry_that_exist(self):
+        self.assertEqual(len(HUNT_PLAYBOOKS), 11)
+        for identity, entry in HUNT_PLAYBOOKS.items():
+            with self.subTest(identity):
+                self.assertEqual({key for step in entry["steps"] for key in re.findall(r"\{([^}]+)\}", step)}, set(entry["needs_keys"]))
+                self.assertLessEqual(set(entry["needs_telemetry"]), set(TELEMETRY_KINDS))
+                self.assertEqual(techniques_in(entry["mitre"]), entry["mitre"])
+
+    def test_source_control_logs_open_the_code_hunts(self):
+        self.assertIn("ci_role_trust_and_cloud_pivot", plan_hunts(CONTRACT)["blind_spots"])
+        connected = CONTRACT.replace("| itsm | Tickets", "| code_host | GitHub repositories and pipelines | event.action | repo_cloned, workflow_run |\n| itsm | Tickets", 1)
+        for hunt_id, event_type in (("insider_departure_exfil", "repo_cloned"), ("ci_role_trust_and_cloud_pivot", "workflow_run")):
+            with self.subTest(hunt_id):
+                hunt = plan_hunts(connected, focus=hunt_id)["hunts"][0]
+                self.assertEqual(hunt["status"], "ready")
+                self.assertIn("code_host", hunt["modules"])
+                self.assertIn(event_type, hunt["event_types"])
 
     def test_a_missing_field_is_a_blind_spot(self):
         no_session = "\n".join(line for line in CONTRACT.splitlines() if not line.startswith("| session |"))
@@ -513,7 +532,7 @@ class ServerTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertFalse(result["isError"], result)
                 self.assertTrue(holds(result["structuredContent"]), result)
-        self.assertEqual({name for name, *_ in SOC_CALLS}, set(TOOLS[10:]))
+        self.assertEqual({name for name, *_ in SOC_CALLS}, set(TOOLS[10:]) - {"backtest_detection", "plan_heal", "verify_heal", "heal_summary"})
 
     def test_every_operation_over_http(self):
         with serving(raw_box()) as server:
@@ -585,11 +604,11 @@ class CliTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn("2 alert(s) in 1 incident(s)", out)
             code, out, _ = run_cli("soc", "hunts", "--contract", os.path.join(SAMPLE, "contract.md"), "--json", "--state-dir", folder)
-            self.assertEqual((code, json.loads(out)["blind_spots"]), (0, []))
+            self.assertEqual((code, json.loads(out)["blind_spots"]), (0, ["ci_role_trust_and_cloud_pivot"]))
             with open(os.path.join(folder, "adapter-contract.md"), "w", encoding="utf-8") as handle:
                 handle.write(CONTRACT)
             with mock.patch("harness.__main__.DEFAULT_CONTRACT", os.path.join(folder, "none.md")):
-                self.assertEqual(json.loads(run_cli("soc", "hunts", "--json", "--state-dir", folder)[1])["blind_spots"], [])
+                self.assertEqual(json.loads(run_cli("soc", "hunts", "--json", "--state-dir", folder)[1])["blind_spots"], ["ci_role_trust_and_cloud_pivot"])
             self.assertEqual(run_cli("soc", "hunts", "--focus", "nonesuch", "--state-dir", folder)[0], 2)
             self.assertEqual(run_cli("soc", "correlate", "--alerts", os.path.join(folder, "none.json"), "--state-dir", folder)[0], 2)
 
@@ -615,7 +634,7 @@ class RepositoryTests(unittest.TestCase):
                 self.assertIn(scope if " " in scope else f"`{scope}`", row)
         for name in (*RESPONSE_ACTIONS, *STATUSES, "world-model.md", "adapter-contract.md", "coverage-map.md", "known-good.md", "purple-team.md", "/web/api/v2.1/dv/init-query"):
             self.assertIn(name, skill)
-        self.assertEqual(len(re.findall(r"(?m)^## Mission \d", skill)), len(MISSIONS))
+        self.assertEqual(len(re.findall(r"(?m)^## Mission \d", skill)), len(MISSIONS) + 1)
 
     def test_links_between_documents_work(self):
         documents = {name: read(ROOT, *name.split("/")) for name in ("SKILL.md", "README.md", "AGENTS.md", "docs/architecture.md")}

@@ -19,7 +19,10 @@ TICKET_ROLES = {
     "implementer": re.compile(r"(?i)implement|assign"), "approver": re.compile(r"(?i)approv"), "summary": re.compile(r"(?i)summary|title|descr"),
     "verification": re.compile(r"(?i)verif"),
 }
+TICKET_TEXT = re.compile(r"(?i)summary|title|descr|detail|reason|justif|note|comment|verif")
 REFERENCE = re.compile(r"(?i)refer")
+GENERIC_ENTITIES = {"system", "root", "admin", "administrator", "guest", "anonymous", "localhost", "127.0.0.1", "::1", "0.0.0.0", "any", "all", "*", "undefined", "local service",
+                    "network service", "nt authority\\system", "multiple", "various"}
 OWN_DOMAIN = re.compile(r"(?i)\bown domains?[^:|\n]*[:|]\s*([^\n]+)")
 DOMAIN = re.compile(r"(?i)\b(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]+\b")
 ORIGIN_DETAIL = re.compile(r"(?i)(^|\.)(geo|as|asn)(\.|$)")

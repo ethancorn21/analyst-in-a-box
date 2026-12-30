@@ -33,11 +33,15 @@ text{fill:var(--fg);font-size:12.5px}
 <text text-anchor="middle" font-weight="600" x="188" y="192.5">box_session</text>
 <text text-anchor="middle" x="188" y="208.5">one case, start</text>
 <text text-anchor="middle" x="188" y="224.5">to decision</text>
-<text class="note" text-anchor="start" x="30" y="282">pentest loop</text>
+<text class="note" text-anchor="start" x="30" y="282">check and heal</text>
 <polygon class="node" points="128.0,248.0 248.0,248.0 248.0,308.0 128.0,308.0"/>
 <text text-anchor="middle" font-weight="600" x="188" y="266.5">purple</text>
 <text text-anchor="middle" x="188" y="282.5">pentest findings</text>
 <text text-anchor="middle" x="188" y="298.5">against logs</text>
+<polygon class="node" points="254.0,248.0 374.0,248.0 374.0,308.0 254.0,308.0"/>
+<text text-anchor="middle" font-weight="600" x="314" y="266.5">heal</text>
+<text text-anchor="middle" x="314" y="282.5">proves a fix,</text>
+<text text-anchor="middle" x="314" y="298.5">keeps the undo</text>
 <text class="note" text-anchor="start" x="30" y="356">SOC missions</text>
 <polygon class="node" points="128.0,322.0 248.0,322.0 248.0,382.0 128.0,382.0"/>
 <text text-anchor="middle" font-weight="600" x="188" y="340.5">soc</text>

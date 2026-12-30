@@ -1,6 +1,6 @@
 # analyst-in-a-box: how it works
 
-**It is a defensive SOC that any AI agent can run, and a test of whether that AI can be trusted to close security alerts.** Section 7 covers the SOC part: discovery, hunts, purple-team checks and response drafts. The sections before it cover the test and the close checks.
+**It is a defensive SOC that any AI agent can run, and a test of whether that AI can be trusted to close security alerts.** Section 7 covers the SOC part: discovery, hunts, purple-team checks, response drafts and self-healing. The sections before it cover the test and the close checks.
 
 **The test.** You give it alerts your team has already resolved. The AI investigates each one again without seeing the answer, and you get a score: how many real attacks it would have closed, and how many harmless alerts it would have passed to a person.
 
@@ -191,6 +191,44 @@ None of this asks a model: the outside agent does the thinking, and the software
 | `BLIND_SPOT_UNLOGGED` | no, and a search worked | no | |
 | `NOT_ASSESSED` | unknown, or the alert has no decision yet | | left out of the rates it cannot answer |
 
+### Self-healing
+
+`heal.py` decides whether a fix may be made, and keeps the proof and the way back. It never makes the change: the outside agent does, with its own tools.
+
+```mermaid
+stateDiagram-v2
+    [*] --> blocked: a gate fails
+    [*] --> pending_approval: gates pass, tier too low or a person is needed
+    [*] --> ready_to_apply: gates pass and the tier allows it
+    pending_approval --> healed_and_verified: approved by name, retest passed
+    ready_to_apply --> healed_and_verified: retest passed
+    pending_approval --> rollback_required: retest failed
+    ready_to_apply --> rollback_required: retest failed
+    healed_and_verified --> rollback_required: a later retest failed
+    rollback_required --> rolled_back: undone
+    healed_and_verified --> rolled_back: undone
+```
+
+| Gate | Applies to | Blocks when |
+|---|---|---|
+| `known_kind`, `target_and_rationale` | all | the kind is unknown, or the target or reason is empty |
+| `not_destructive` | all | an action or command says delete, wipe, format, drop, purge or similar, or hides behind look-alike letters |
+| `action_fits_kind` | all | the action works against its kind, or a containment is not one of the twelve reversible actions |
+| `rollback_ready` | all | there is no concrete way back. Rules and permissions get a default one |
+| `exact_target` | `micro_contain` | the target is a wildcard, a range, a list, everyone or a shared account |
+| `evidence_cited` | `micro_contain` | nothing is cited |
+| `less_access_than_before` | `permission_tighten` | the replacement can still change things, or is not named |
+| `backtest_passed`, `rule_is_the_tested_rule` | `detection_deploy` | the proof is missing, failed or does not add up, or another rule, grouping or threshold was tested |
+
+| Question | How the software answers it |
+|---|---|
+| Does the rule catch the attack without flooding the queue? | it runs the rule on the attack rows and the benign rows and counts matched events. Stages that hide the count (`head`, `tail`, `count`) are refused, and an empty sample proves nothing. With `group_by` it counts groups that reach the threshold, by rows or by different values |
+| Did that backtest really happen? | the box keeps its own proofs. One it did not produce can only wait for a person |
+| May the agent apply it alone? | tier 1 for rules, logging and permissions, tier 2 for containment. The tier comes from the world model, never from the request |
+| Is the cited threat real? | containment is refused when this box closed the cited alert, and carries a warning when the box has no `escalate_tp` for it |
+
+The names of actions are checked, not their effects, and the retest is what the caller reports. Both limits are why a real write permission should be as narrow as the heal itself.
+
 ## 8. What is not automatic yet
 
 | You still have to | Today |
@@ -201,7 +239,8 @@ None of this asks a model: the outside agent does the thinking, and the software
 | Choose an AI | edit `config/models.json` and add its credentials |
 | Run it continuously | `watch` is the loop; you write the command that lists new alerts, and a supervisor or cron keeps it running |
 | Act on a decision | `--on-decision` hands it to your own command |
-| Connect a platform, enable a rule, run a response step | the box writes the instructions or the draft; a person does it |
+| Connect a platform, run a response step | the box writes the instructions or the draft; a person does it |
+| Apply a heal | the box gates and records it; the agent applies it with its own tools, or a person does |
 
 If the AI cannot be reached, every alert goes to a person, so the score shows 0 missed attacks. Check the error count (`backend-err`) before trusting a result.
 
@@ -230,12 +269,13 @@ The rest of this page is for people changing the code. The diagrams are generate
 
 | Module | Imports |
 |---|---|
-| `__main__` | `adapter`, `audit`, `box_session`, `clock`, `gates`, `http_server`, `integrity`, `mcp_server`, `models`, `mutate`, `policy`, `probe`, `purple`, `runner`, `scorer`, `skeptic`, `staged`, `verify`, `watch` |
+| `__main__` | `adapter`, `audit`, `box_session`, `clock`, `gates`, `heal`, `http_server`, `integrity`, `mcp_server`, `models`, `mutate`, `policy`, `probe`, `purple`, `runner`, `scorer`, `skeptic`, `staged`, `verify`, `watch` |
 | `adapter` | `clock`, `query` |
 | `audit` | `adapter`, `clock`, `frame`, `models`, `runner` |
-| `box_session` | `adapter`, `audit`, `clock`, `dossier`, `gates`, `policy`, `probe`, `purple`, `query`, `runner`, `schema`, `soc`, `staged`, `verify`, `watch`, `world` |
+| `box_session` | `adapter`, `audit`, `clock`, `dossier`, `gates`, `heal`, `policy`, `probe`, `purple`, `query`, `runner`, `schema`, `soc`, `staged`, `verify`, `watch`, `world` |
 | `dossier` | `frame`, `runner`, `schema` |
 | `gates` | `adapter`, `clock`, `integrity`, `policy`, `query`, `schema` |
+| `heal` | `adapter`, `clock`, `dossier`, `gates`, `query`, `soc`, `watch`, `world` |
 | `http_server` | `box_session` |
 | `mcp_server` | `box_session`, `frame` |
 | `models` | `miniyaml` |
@@ -298,6 +338,7 @@ Run as `python3 -m harness <command>`.
 | `mcp` | `cmd_mcp`, `run_box` | serve the box to an MCP client over stdio |
 | `serve` | `cmd_serve`, `run_box` | serve the box over HTTP with an OpenAPI description |
 | `soc discover`, `soc correlate`, `soc hunts`, `soc purple` | `cmd_soc_discover`, `cmd_soc_correlate`, `cmd_soc_hunts`, `cmd_soc_purple` | the SOC missions from a shell, with no model |
+| `soc heal` | `cmd_soc_heal` | backtest, plan and verify a heal from JSON files, or print the healing report; exit 0 only when nothing is refused or waiting for a person |
 | `validate` | `cmd_validate` | check an export for leaked answers and coverage |
 | `schema` | `cmd_schema` | list what an adapter can discover about its data |
 | `probe` | `cmd_probe` | check an adapter and a contract's example query, draft a contract; exit 1 on a problem |
@@ -311,7 +352,7 @@ Run as `python3 -m harness <command>`.
 | `build_verifier`, `chosen_gates` | assemble integrity, gates, policy and skeptic from the flags |
 | `recorded_proposal`, `replay_closes`, `report_closes`, `write_replayed`, `breach_code` | shared by `check-policy` and `check-gates` |
 | `box_contract`, `bearer_token` | contract and token for `gate`, `mcp` and `serve` |
-| `soc_box`, `existing_state`, `read_items`, `print_result` | shared by the `soc` commands |
+| `soc_box`, `existing_state`, `read_items`, `read_object`, `print_result` | shared by the `soc` commands |
 | `staged_parts`, `run_staged` | build the investigator and judge clients, run `replay --engine staged` |
 | `alerts_in`, `read_triage_input`, `cleaned` | read live alerts from a file or stdin, drop disposition fields |
 | `deliver`, `attempt`, `run_hook`, `queue_record`, `open_trace`, `append_line`, `check_appendable` | print a decision, then trace, queue and hook it; a failure there is a warning |
@@ -475,11 +516,11 @@ Time isolates mutants; renaming is a second layer. Shared accounts (`root`), pla
 | `http_server.py` | `BoxServer`, `Handler` | loopback by default, bearer token, Host check, body limits |
 | `http_server.py` | `ROUTES`, `openapi` | the routes, and the OpenAPI 3.1 document built from them |
 
-#### SOC missions: `world.py`, `soc.py`, `purple.py`
+#### SOC missions: `world.py`, `soc.py`, `purple.py`, `heal.py`
 
 | File | Function or class | Purpose |
 |---|---|---|
-| `world.py` | `CONNECTOR_CATALOG`, `MISSIONS`, `CATEGORIES` | the platforms it knows, with setup, scopes and drawbacks; the six missions |
+| `world.py` | `CONNECTOR_CATALOG`, `MISSIONS`, `CATEGORIES` | the platforms it knows, with setup, scopes and drawbacks; the six missions of the unlock menu |
 | `world.py` | `connectors_in`, `connector_id` | whole-word platform matching, longest name first |
 | `world.py` | `audit_permissions`, `classify_tool`, `write_word_in_name`, `write_word_in_scope` | which tools and scopes can change something |
 | `world.py` | `WorldModel` | what is known, saved as JSON and Markdown; `discover`, `update`, `unlock_menu`, `onboarding_questions`, `render_markdown` |
@@ -490,7 +531,11 @@ Time isolates mutants; renaming is a second layer. Shared accounts (`root`), pla
 | `purple.py` | `assess_finding`, `Finding`, `Telemetry`, `Triage` | one finding to a status and a task |
 | `purple.py` | `gather_evidence` | search the connected SIEM for a finding, through the same read-only guard |
 | `purple.py` | `purple_summary`, `render_purple` | rates over what could be answered, and `purple-team.md` |
-| all | `WorldError`, `SocError`, `PurpleError` | bad input |
+| `heal.py` | `backtest_detection` | run a rule on attack and benign rows; recall, false-positive rate and reasons |
+| `heal.py` | `plan_heal`, `safety_gates`, `rollback_record` | one planned heal through the gates to a status, with its rollback |
+| `heal.py` | `verify_heal` | the retest: healed, rollback required or rolled back |
+| `heal.py` | `HealLedger`, `heal_kpis`, `render_healing` | the append-only log, the proofs this box produced, the counts and `healing-report.md` |
+| all | `WorldError`, `SocError`, `PurpleError`, `HealError` | bad input |
 
 #### Delayed audit: `audit.py`
 

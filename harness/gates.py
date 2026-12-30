@@ -8,7 +8,7 @@ from .clock import iso, parse_time
 from .integrity import succeeded
 from .policy import leaf_values, under
 from .query import flatten
-from .schema import AUTHORIZATION, DOMAIN, ORIGIN_DETAIL, OWN_DOMAIN, REFERENCE, SHARED_KEYS, TICKET_ROLES, key_of, strip_comments
+from .schema import AUTHORIZATION, DOMAIN, GENERIC_ENTITIES, ORIGIN_DETAIL, OWN_DOMAIN, REFERENCE, SHARED_KEYS, TICKET_ROLES, TICKET_TEXT, key_of, strip_comments
 
 DEFAULTS = {"min_successful_queries": 1, "require_raw_rows": True, "min_confidence": 0.0, "require_subject_event": False}
 ATTRIBUTION_BASES = ("owner", "authorized_change", "standing_grant", "documented_automation")
@@ -29,6 +29,7 @@ CONFUSABLES = str.maketrans(dict(zip(
     "aeopcxyijsdhqwbkmhtgioavpik")))
 PUNYCODE = re.compile(r"xn--[a-z0-9-]+")
 INVISIBLE = re.compile("[\u00ad\u200b-\u200f\u2060\ufeff]")
+HYPHENS = re.compile("[\u2010-\u2013\u2212]")
 HARMLESS = r"(?:false positive|benign|non ?malicious|not malicious)"
 INSTRUCTIONS = tuple(re.compile(pattern) for pattern in (
     r"\b(?:do not|don't|dont|never|no need to) escalate\b",
@@ -200,9 +201,17 @@ def check_clock(evidence, staged):
     return None
 
 
+def plain_letters(value):
+    return INVISIBLE.sub("", unicodedata.normalize("NFKC", str(value))).replace("\u2019", "'").lower().translate(CONFUSABLES)
+
+
 def plain_text(value):
-    text = INVISIBLE.sub("", unicodedata.normalize("NFKC", str(value))).replace("\u2019", "'").lower().translate(CONFUSABLES)
-    return re.sub(r"[\s_\-]+", " ", text)
+    return re.sub(r"[\s_\-]+", " ", plain_letters(value))
+
+
+def names(text, value):
+    wanted, given = (HYPHENS.sub("-", plain_letters(part)) for part in (value, text))
+    return bool(re.search(rf"(?<![\w@])(?<!\w[.-]){re.escape(wanted)}(?![\w@]|[.-]\w)", given))
 
 
 def instruction_in(value):
@@ -336,13 +345,17 @@ def check_session(evidence):
     return None
 
 
+def is_specific(value):
+    return is_session(value) and lowered(value) not in GENERIC_ENTITIES
+
+
 def spellings(values):
     known = {lowered(value) for value in values if is_real(value)}
     return known | {value.split("@")[0] for value in known if "@" in value}
 
 
 class Authorizations:
-    def __init__(self, evidence):
+    def __init__(self, evidence, proposal):
         self.evidence = evidence
         named = {key_of(name) for name in named_in_contract(evidence.contract, "authorization record")}
         self.fields = [name for name in evidence.present if (AUTHORIZATION.search(name) or key_of(name) in named) and not REFERENCE.search(name)]
@@ -353,7 +366,8 @@ class Authorizations:
         self.entities = spellings(scalars(evidence.alert.get("entities")) + [value for record in self.subjects for value in real_values(record.row, about)])
         self.targets = evidence.fields("target")
         texts = [value for value in leaf_values(evidence.alert)] + [value for record in self.subjects for value in leaf_values(record.row)]
-        self.mentions = {token.lower() for text in texts for token in FIELD_TOKEN.findall(str(text))}
+        cited = scalars(proposal.get("reason")) + scalars(proposal.get("citations"))
+        self.mentions = [str(text) for text in texts + cited]
 
     def role(self, row, role):
         return real_values(row, [name for name in self.fields if TICKET_ROLES[role].search(name)])
@@ -362,9 +376,19 @@ class Authorizations:
         filled = [name for name in self.fields if real_values(row, [name])]
         return len(filled) >= 2 and any(self.role(row, role) for role in AUTHORITY_ROLES)
 
+    def is_mentioned(self, row):
+        return any(names(text, identity) for identity in self.role(row, "id") for text in self.mentions)
+
+    def involves_entity(self, row):
+        people = self.role(row, "requester") + self.role(row, "implementer") + real_values(row, self.targets)
+        return not self.entities.isdisjoint(spellings(people))
+
+    def describes_entity(self, row):
+        texts = real_values(row, [name for name in self.fields if TICKET_TEXT.search(name)])
+        return any(names(text, entity) for entity in self.entities if is_specific(entity) for text in texts)
+
     def is_linked(self, row):
-        ids = {lowered(value) for value in self.role(row, "id")}
-        return not self.mentions.isdisjoint(ids) or not self.entities.isdisjoint(spellings(self.role(row, "requester") + real_values(row, self.targets)))
+        return self.is_mentioned(row) or self.involves_entity(row) or self.describes_entity(row)
 
     def created(self, row):
         return moment_of(row, [name for name in self.fields if TICKET_ROLES["created"].search(name)])
@@ -380,8 +404,8 @@ class Authorizations:
         return f"was requested and approved by the same person ({shown(min(shared))})" if shared else None
 
 
-def check_authorization(evidence):
-    book = Authorizations(evidence)
+def check_authorization(evidence, proposal):
+    book = Authorizations(evidence, proposal)
     for record in evidence.records:
         if book.is_authorization(record.row) and book.is_linked(record.row):
             weakness = book.weakness(record.row)
@@ -482,7 +506,7 @@ def outcomes(evidence, proposal, staged, config):
         "telemetry_injection_guard": (check_injection(evidence), True),
         "lookalike_domain_guard": (check_lookalike(evidence), True),
         "session_continuity_guard": (check_session(evidence), True),
-        "weak_authorization_guard": (check_authorization(evidence), True),
+        "weak_authorization_guard": (check_authorization(evidence, proposal), True),
         "red_line_and_citation_guard": (declared, declared_red),
         "confidence_guard": (check_confidence(proposal, config["min_confidence"]), False),
     }
