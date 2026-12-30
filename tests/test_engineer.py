@@ -461,6 +461,36 @@ class SiemHealthTests(unittest.TestCase):
         self.assertEqual(report["unmeasured_sources"], ["unknown"])
         self.assertEqual(issues(health(sources=[{"name": "stale", "last_event": "2026-11-03T00:00:00Z"}], stale_hours=72), "silent_source"), [])
 
+    def test_quiet_event_driven_sources_get_a_note_and_not_an_f(self):
+        old = "2026-11-01T00:00:00Z"
+        sources = [{"name": name, "last_event": old, "daily_events": 0, "baseline_daily_events": 50} for name in ("ufw", "ufw.log", "/var/log/ufw.log", "fail2ban", "audit_alerts", "ids", "ips", "firewall_blocks", "waf_blocks")]
+        sources += [{"name": "door alarms", "last_event": old, "cadence": "event-driven"}]
+        report = health(sources=sources)
+        self.assertEqual((report["issues"], report["grade"], {item["grade"] for item in report["sources"]}, report["ignored_source_keys"]), ([], "A", {"A"}, []))
+        self.assertEqual({item["source"] for item in report["notes"]}, {item["name"] for item in sources})
+        self.assertIn("quiet window may be normal", report["notes"][0]["note"])
+        self.assertIn("Quiet, not counted as broken: ufw.log. No event for 108 hours", report["markdown"])
+
+    def test_an_event_driven_source_never_seen_is_not_measured(self):
+        for given in ({"expected": True}, {"last_event": None}, {"expected": True, "daily_events": 0}):
+            with self.subTest(given):
+                report = health(sources=[{"name": "okta", "last_event": AS_OF}, {"name": "ufw.log", **given}])
+                self.assertEqual({item["source"]: item["grade"] for item in report["sources"]}, {"okta": "A", "ufw.log": "not measured"})
+                self.assertEqual((report["issues"], report["unmeasured_sources"], len(report["notes"])), ([], ["ufw.log"], 1))
+
+    def test_event_driven_sources_can_still_fail(self):
+        old = "2026-11-01T00:00:00Z"
+        sources = [{"name": "ufw.log", "enabled": False, "last_event": old}, {"name": "fail2ban", "cadence": "continuous", "last_event": old}, {"name": "journal", "last_event": old},
+                   {"name": "customer_ids", "last_event": old}, {"name": "sshd", "enabled": False, "expected": True}]
+        report = health(sources=sources)
+        self.assertEqual({item["source"]: item["grade"] for item in report["sources"]}, {item["name"]: "F" for item in sources})
+        self.assertEqual(report["notes"], [])
+        unreadable, = issues(health(sources=[{"name": "ufw", "last_event": "yesterday"}]), "silent_source")
+        self.assertEqual(unreadable["severity"], "medium")
+        self.assertEqual(len(issues(health(sources=[{"name": "ufw", "last_event": AS_OF, "daily_events": 400, "baseline_daily_events": 100}]), "volume_spike")), 1)
+        with self.assertRaisesRegex(EngineerError, "cadence"):
+            health(sources=[{"name": "a", "last_event": AS_OF, "cadence": "sometimes"}])
+
     def test_a_source_that_nothing_describes_is_not_graded(self):
         alive = {"name": "okta", "last_event": AS_OF}
         report = health(sources=[alive, {"name": "firewall", "last_seen": "2026-11-01T00:00:00Z"}])

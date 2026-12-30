@@ -459,14 +459,14 @@ class AnalystBox:
                 self.attempt(name, lambda: self.state.append(name, record))
         return record
 
-    def soc_discover(self, tools=None, env_keys=None, signals=None, scopes=None):
+    def soc_discover(self, tools=None, env_keys=None, signals=None, scopes=None, os_groups=None, sudo_nopasswd=None):
         with input_errors(), self.lock:
-            return self.world.discover(others_tools(tools), env_keys, signals, scopes, type(self.adapter).__name__ if self.adapter else None)
+            return self.world.discover(others_tools(tools), env_keys, signals, scopes, type(self.adapter).__name__ if self.adapter else None, os_groups, sudo_nopasswd)
 
-    def audit_permissions(self, tools=None, scopes=None, detected_stack=None, connected_stack=None):
+    def audit_permissions(self, tools=None, scopes=None, detected_stack=None, connected_stack=None, os_groups=None, sudo_nopasswd=False):
         with input_errors(), self.lock:
             return world_audit(others_tools(tools), scopes, self.world.detected_stack if detected_stack is None else detected_stack,
-                               self.world.connected_stack if connected_stack is None else connected_stack)
+                               self.world.connected_stack if connected_stack is None else connected_stack, os_groups, sudo_nopasswd)
 
     def documents(self):
         return {**self.world.render_markdown(), purple.PURPLE_DOC: purple.render_purple(self.soc_records[PURPLE].values())}
@@ -716,6 +716,8 @@ TOOL_LIST = {"type": "array", "description": "Every tool attached to you, as its
     "type": "object", "required": ["name"], "additionalProperties": True, "properties": {
         "name": text("Tool name."), "description": text("Tool description."), "annotations": open_object("MCP hints, such as readOnlyHint and destructiveHint.")}}}
 SCOPES = text_items("API scopes, roles or permissions the agent's credentials hold.")
+OS_ACCESS = {"os_groups": text_items("With a shell on a Linux host: the group names of your own user, as id -nG prints them."),
+             "sudo_nopasswd": flag("With a shell on a Linux host: true when sudo runs commands without a password.")}
 PLATFORM_IDS = f"Platform ids: {', '.join(CONNECTOR_CATALOG)}."
 ALERTS = object_list("Alerts with alert_id, time, module, severity and entities. Default: the box's own alert source.")
 WORLD_FIELDS = {
@@ -759,7 +761,9 @@ SCHEMA_FIELDS = text_items("Field names that exist in the SIEM. Default: those i
 SOURCES = {"type": "array", "description": "Log sources and their volume.", "items": {"type": "object", "required": ["name"], "additionalProperties": True, "properties": {
     "name": text("Source name, as in the events' module or source field."), "enabled": flag("False when collection is turned off."), "last_event": text("Time of the newest event, ISO-8601 UTC."),
     "daily_events": {"type": "number", "description": "Events in the last day."}, "baseline_daily_events": {"type": "number", "description": "Events on a usual day."},
-    "expected": flag("True when it must be sending; false when silence is fine.")}}}
+    "expected": flag("True when it must be sending; false when silence is fine."),
+    "cadence": {"type": "string", "enum": list(engineer.CADENCES), "description": "continuous (default), or event_driven for a source that writes only when something happens, such as a firewall block log. "
+                "Quiet hours do not lower an event-driven source's grade. Names such as ufw.log and fail2ban are event-driven unless you say continuous."}}}}
 SAMPLE_EVENTS = object_list("Whole raw events, unedited: a fair sample from each log source.")
 TP_ROWS = object_list("Raw events of known attacks. No suggestion may stop matching any of them.")
 BENIGN_ROWS = object_list("Whole raw events from ordinary days on the same source, at least 50.")
@@ -807,10 +811,12 @@ OPERATIONS = {operation.name: operation for operation in (
               ("alert_id", "verdict", "reason"), lambda box, **given: box.submit_verdict(**given), False),
     Operation("soc_discover", "Start here. Find the security stack from attached tools, environment variable names and observed signals, audit your own permissions, and get the "
               "onboarding questions and the unlock menu. Pass variable names only, never values.",
-              {"tools": TOOL_LIST, "env_keys": text_items("Environment variable names. Never send values."), "signals": text_items("Software, log sources or documents seen here."), "scopes": SCOPES}, (),
+              {"tools": TOOL_LIST, "env_keys": text_items("Environment variable names. Never send values."), "scopes": SCOPES,
+               "signals": text_items("Software, log sources or documents seen here. On a Linux host, name journalctl, systemctl, ss, auditd or a /var/log file only if you just read it: that counts as read access."),
+               **OS_ACCESS}, (),
               lambda box, **given: box.soc_discover(**given), False),
     Operation("audit_permissions", "Check attached tools and scopes for rights that read-only triage and hunting do not need, and list what is detected but not connected. Nothing is stored.",
-              {"tools": TOOL_LIST, "scopes": SCOPES, "detected_stack": text_items(PLATFORM_IDS), "connected_stack": text_items(PLATFORM_IDS)}, (),
+              {"tools": TOOL_LIST, "scopes": SCOPES, "detected_stack": text_items(PLATFORM_IDS), "connected_stack": text_items(PLATFORM_IDS), **OS_ACCESS}, (),
               lambda box, **given: box.audit_permissions(**given)),
     Operation("get_world_model", "Read what is known about this environment, with its Markdown documents: world model, coverage map, known good and purple team.", {}, (),
               lambda box: box.get_world_model()),

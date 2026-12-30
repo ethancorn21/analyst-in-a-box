@@ -826,12 +826,13 @@ def existing_state(args):
 def cmd_soc_discover(args):
     tools = read_items(args.tools, "tools") if args.tools else None
     with soc_box(args.state_dir or SOC_DIR) as box:
-        found = box.soc_discover(tools, [] if args.no_env else sorted(os.environ), args.signals, args.scopes)
+        found = box.soc_discover(tools, [] if args.no_env else sorted(os.environ), args.signals, args.scopes, args.os_groups, args.sudo_nopasswd)
         folder = box.world.state_dir
     audit = found["permission_audit"]
     lines = ["Security stack:"] + [f"  {item['name']}: {'connected' if item['connected'] else 'found, no confirmed access'} ({', '.join(name for names in item['evidence'].values() for name in names)})"
                                    for item in found["detected_stack"]]
     lines += [] if found["detected_stack"] else ["  nothing recognised"]
+    lines += [] if found["connected_stack"] else ["  On a Linux host no SIEM is needed: read its logs, then run this again with --signals journalctl /var/log/auth.log (only what you could read) --os-groups $(id -nG)"]
     lines += ["", f"Permissions: {audit['posture']}"] + [f"  - {advice}" for advice in audit["recommendations"]]
     for item in audit["under_provisioned"]:
         lines += ["", f"To connect {item['name']}:", f"  MCP: {item['connection_options']['mcp']}", f"  API: {item['connection_options']['rest_api']}"]
@@ -1303,9 +1304,11 @@ def build_parser():
     writes, reads = f"where the world model and its Markdown files are kept (default {SOC_DIR})", f"read the world model from here (default {SOC_DIR} when it exists)"
 
     p = soc_action("discover", cmd_soc_discover, "find the security stack, audit permissions and print the unlock menu", writes)
-    p.add_argument("--signals", nargs="*", help="software, log sources or products seen here")
+    p.add_argument("--signals", nargs="*", help="software, log sources or products seen here; on a Linux host, journalctl, ss, systemctl or a /var/log file that you could read counts as read access")
     p.add_argument("--tools", help='JSON file of attached tools: a list, or an MCP tools/list result {"tools": [...]}')
     p.add_argument("--scopes", nargs="*", help="API scopes, roles or permissions the agent holds")
+    p.add_argument("--os-groups", nargs="*", help="groups of the agent's own user on this host: --os-groups $(id -nG)")
+    p.add_argument("--sudo-nopasswd", action=argparse.BooleanOptionalAction, help="whether sudo runs commands for this user without a password")
     p.add_argument("--no-env", action="store_true", help="do not look at environment variable names (values are never read)")
 
     p = soc_action("correlate", cmd_soc_correlate, "group related alerts into incidents", reads)
@@ -1338,7 +1341,7 @@ def build_parser():
     p.add_argument("--tp-rows", help="JSON or JSONL raw events of known attacks: every one must still match")
     p.add_argument("--benign-rows", help="JSON or JSONL raw events from ordinary days, to measure the false-positive rate")
     p.add_argument("--siem-health", action="store_true", help="check the log pipeline; needs --sources, --events or both")
-    p.add_argument("--sources", help="JSON or JSONL log sources: name, enabled, last_event, daily_events, baseline_daily_events, expected")
+    p.add_argument("--sources", help="JSON or JSONL log sources: name, enabled, last_event, daily_events, baseline_daily_events, expected, cadence (continuous or event_driven)")
     p.add_argument("--events", help="JSON or JSONL raw sample events")
     p.add_argument("--alerts", help="JSON or JSONL alerts, to measure how noisy each rule is")
     p.add_argument("--decisions", help="Decision JSON lines from triage, such as decisions.jsonl")

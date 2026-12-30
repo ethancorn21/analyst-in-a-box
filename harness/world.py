@@ -20,9 +20,9 @@ MISSIONS = {
 }
 CATEGORIES = {
     "siem": "SIEM and log search", "edr": "Endpoint detection", "idp": "Identity provider", "cloud": "Cloud audit logs", "itsm": "Tickets and changes",
-    "pentest_bas": "Pentest and attack simulation",
+    "pentest_bas": "Pentest and attack simulation", "host": "Linux host logs and posture",
 }
-TELEMETRY = ("siem", "edr", "idp", "cloud")
+TELEMETRY = ("siem", "edr", "idp", "cloud", "host")
 AUTONOMY = {0: "advisory: every decision and heal waits for a person",
             1: "gated_auto_close: closes and defensive heals (detections, logging, permissions) may proceed when all gates pass",
             2: "gated_containment: also allows reversible micro-containment when every gate and rollback check passes"}
@@ -110,7 +110,7 @@ CONNECTOR_CATALOG = {entry["id"]: entry for entry in (
         ["Directory.Read.All exposes the whole directory. Start with AuditLog.Read.All alone.", "Application.ReadWrite.All is close to full control of the tenant: refuse it."],
         ["Register an app with certificate sign-in and consent only to the read permissions."]),
     connector(
-        "aws_cloudtrail", "AWS CloudTrail / GuardDuty", "cloud", ["aws", "cloudtrail", "guardduty", "amazonwebservices"],
+        "aws_cloudtrail", "AWS CloudTrail / GuardDuty", "cloud", ["aws", "awscloudtrail", "awsiam", "cloudtrail", "guardduty", "amazonwebservices", "boto3"],
         "Use an AWS MCP server that runs under a read-only role, never under an administrator profile.",
         "An IAM role with short-lived credentials that can look up events and read findings.",
         ["cloudtrail:LookupEvents", "guardduty:GetFindings", "guardduty:ListFindings"], ["AdministratorAccess", "PowerUserAccess", "iam:*", "cloudtrail:StopLogging"],
@@ -169,6 +169,16 @@ CONNECTOR_CATALOG = {entry["id"]: entry for entry in (
         ["purple_team", "detection_engineering"],
         ["The agent reads results and never runs tests: an authorized person does that.", "Tests leave real traces on hosts, which look like attacks to anyone not told."],
         ["Share the execution log as a file or an index the agent can read."]),
+    connector(
+        "linux_host", "Linux host", "host", ["linuxhost", "journalctl", "journald", "systemdjournal", "systemctl", "varlog", "auditd", "ausearch", "ufw", "ufwlog", "fail2ban"],
+        "Use an MCP server that offers only named read commands, such as a journal search or a listener list. Do not attach a general shell server.",
+        "No API is needed. Read the local journal, /var/log, ss and systemctl through an allowlist of read-only commands. Then run discovery again and name what you read as signals, such as journalctl or /var/log/auth.log.",
+        ["Dedicated non-root user", "systemd-journal", "adm"], ["root", "NOPASSWD sudo", "sudo", "wheel", "docker", "lxd", "Unrestricted shell execution"],
+        ["triage_correlation", "threat_hunting", "exposure_sweeps", "response_planning"],
+        ["Anyone who can reach a listening service can write text into these logs, and a general shell would let that text run commands.",
+         "Root on the host can rewrite its local logs: ship them to another machine before you treat them as proof.",
+         "The docker and lxd groups are root by another name, because a container can mount the host's file system."],
+        ["Create a user with no sudo rights, add it only to systemd-journal (and to adm where /var/log needs it), and allow only the read commands it needs."]),
 )}
 
 DECOYS = ("redissentinel", "hashicorpsentinel", "elasticbeanstalk", "elasticip", "elasticloadbalancing", "elasticcontainer")
@@ -182,6 +192,29 @@ WRITE_VERBS = {"delete", "destroy", "contain", "isolate", "kill", "disable", "re
                "grant", "suspend", "deactivate", "wipe", "shutdown", "stop", "manage", "insert", "rename", "overwrite", "unblock", "uninstall"}
 ADMIN_WORDS = {"admin", "administrator", "superuser", "poweruser", "owner", "editor", "contributor", "root"}
 ADMIN_PHRASES = ("fullaccess", "fullcontrol", "administratoraccess", "poweruseraccess", "liveresponse", "remoteshell", "runcommand", "runscript", "executecommand")
+SHELL_TOOLS = {"bash", "sh", "zsh", "shell", "cmd", "powershell", "terminal", "exec", "runcommand", "execcommand", "executecommand", "runshell", "runbash", "executebash", "localshell",
+               "shellexec", "runshellcommand", "executeshellcommand", "runterminalcommand", "runterminalcmd", "runinterminal"}
+CONTAINER_ROOT = "can start a container that mounts the host's file system, which is root on the host without a password"
+ROOT_GROUPS = {
+    "root": "can read and change files that belong to the root group",
+    "sudo": "can run commands as root through sudo",
+    "wheel": "can run commands as root through sudo or su",
+    "docker": CONTAINER_ROOT,
+    "lxd": CONTAINER_ROOT,
+    "incus-admin": CONTAINER_ROOT,
+    "incus": "can start containers through the Incus daemon, and becomes root on the host if its project allows privileged containers or host mounts",
+    "libvirt": "can define a virtual machine that uses the host's own disks, which gives root on the host",
+    "kvm": "can use the kernel's virtualization device, which opens a wider attack surface in the kernel",
+    "disk": "can read and write raw disks, which bypasses every file permission",
+    "shadow": "can read the password hashes in /etc/shadow and crack them offline",
+}
+OS_GROUP, OS_PRIVILEGE = "os_group", "os_privilege"
+AWS_SETTING = re.compile(r"(?i)(?<![a-z0-9])aws_(?=(?:ca_bundle|pager|sdk_load_config|ec2_metadata_\w+|cli_auto_prompt|cli_file_encoding|config_file|max_attempts|retry_mode|"
+                         r"default_output|default_region|region)(?![a-z0-9_]))")
+AWS_CREDENTIAL = re.compile(r"(?i)aws_(?:access_key|secret_(?:access_)?key|session_token|security_token|(?:default_)?profile(?![a-z0-9])|role_arn|web_identity_token_file|"
+                            r"shared_credentials_file|container_credentials_|sso_)")
+LOCAL_COMMAND = re.compile(r"^\s*(ss)(?:\s|$)|(?<![\w.])(auth\.log)(?!\w)")
+HOST_READERS = {"journalctl", "systemctl", "varlog", "ufwlog", "auditd", "ausearch", "ss", "auth.log"}
 JOINERS = {"and", "or", "then"}
 SAYS_WRITE = re.compile(rf"(?i)(?:^|[.;:!?]\s+|\b(?:can|will|may)\s+(?:also\s+)?)({'|'.join(sorted(WRITE_VERBS - {'set', 'add', 'close', 'contain', 'block', 'stop'}))})(?:e?s)?\b")
 BLAST_RADIUS = ("The agent reads text that attackers can write (alerts, logs, tickets, mail). If such text ever steers it, everything this permission allows is what the "
@@ -216,13 +249,23 @@ def spans_of(words, key):
 
 
 def connectors_in(text):
-    words, taken, found = words_in(text), set(), {}
+    words, taken, found = words_in(AWS_SETTING.sub("", str(text))), set(), {}
     for key, identity in KEYWORDS:
         for first, last in spans_of(words, key):
             if taken.isdisjoint(range(first, last)):
                 taken.update(range(first, last))
-                if identity:
-                    found.setdefault(identity, key)
+                if identity and (identity not in found or key in HOST_READERS and found[identity] not in HOST_READERS):
+                    found[identity] = key
+    local = LOCAL_COMMAND.search(str(text))
+    if local and found.get("linux_host") not in HOST_READERS:
+        found["linux_host"] = local.group(1) or local.group(2)
+    return found
+
+
+def connectors_in_env(name):
+    found = connectors_in(name)
+    if found.get("aws_cloudtrail") == "aws" and not AWS_CREDENTIAL.search(name):
+        del found["aws_cloudtrail"]
     return found
 
 
@@ -257,6 +300,11 @@ def write_word_in_name(name):
             return word
     phrase = admin_phrase(words)
     return phrase or (next((word for word in words if word in ADMIN_WORDS), None) if reads is None else None)
+
+
+def is_open_shell(name):
+    base, _, limits = name.partition("(")
+    return not limits.strip("*: )") and "".join(words_in(re.split(r"__|[./:]", base)[-1])) in SHELL_TOOLS
 
 
 def classify_tool(tool):
@@ -300,6 +348,34 @@ def excess(kind, name, matched, claims_read_only=False):
             "blast_radius": BLAST_RADIUS, "remediation": fix}
 
 
+def open_shell(tool):
+    name = tool["name"]
+    return {"kind": "tool", "name": name, "matched": "unrestricted shell", "claims_read_only": tool["hints"].get("readOnlyHint") is True,
+            "reason": f"{name} runs any command as the agent's operating system user. Text that an attacker plants in a log can steer the agent into running commands of the attacker's choice.",
+            "blast_radius": f"{BLAST_RADIUS} With a shell, that is every file, credential, network path and process this user can reach.",
+            "remediation": f"Replace {name} with an allowlist of read-only commands, or with tools that only read logs. If it must stay, run it as a dedicated user without sudo or container groups, "
+                           "and ask a person before each command that is not on the list."}
+
+
+def group_names(values):
+    if not isinstance(values, (list, tuple, set)) or not all(isinstance(value, str) for value in values):
+        raise WorldError("os_groups must be a list of group names, such as the words that id -nG prints")
+    return list(dict.fromkeys(name for value in values for name in re.split(r"[\s,]+", value.strip().lower()) if name))
+
+
+def os_excess(os_groups=None, sudo_nopasswd=False):
+    found = [{"kind": OS_GROUP, "name": name, "matched": name, "claims_read_only": False, "reason": f"Membership of the {name} group {ROOT_GROUPS[name]}.",
+              "blast_radius": f"{BLAST_RADIUS} Here that reaches beyond the agent's own user.",
+              "remediation": f"Take the agent's user out of the {name} group, or run the agent as a dedicated user that is only in systemd-journal or adm. Start a new session, because a running one keeps its groups."}
+             for name in group_names(os_groups or []) if name in ROOT_GROUPS]
+    if sudo_nopasswd:
+        found.append({"kind": OS_PRIVILEGE, "name": "NOPASSWD sudo", "matched": "NOPASSWD", "claims_read_only": False,
+                      "reason": "sudo runs commands as root for this user without asking for a password, so nothing stands between a tricked agent and root.",
+                      "blast_radius": f"{BLAST_RADIUS} Here that can be the whole host.",
+                      "remediation": "Remove the NOPASSWD rule for the agent's user from /etc/sudoers and /etc/sudoers.d. If one root-only read is needed, allow that exact command with fixed arguments."})
+    return found
+
+
 def missing_connector(identity):
     entry = CONNECTOR_CATALOG[identity]
     return {"id": identity, "name": entry["name"], "category": entry["category"],
@@ -315,13 +391,16 @@ def finished_audit(over, unclear, read_only, detected, connected, examined):
     advice += [f"Check by hand what the tool {name} can change: its name and description do not say." for name in unclear]
     advice += [f"Connect {item['name']} read-only (grant only: {', '.join(item['minimal_scopes'])}), or tell the agent to leave it out." for item in under]
     if not examined:
-        advice.append("Pass the list of attached tools or granted scopes: nothing was examined, so nothing is proven safe.")
+        advice.append("Pass the list of attached tools or granted scopes: no tool or scope was examined, so nothing is proven safe.")
     return {"posture": posture, "over_provisioned": over, "under_provisioned": under, "read_only_tools": read_only, "unclassified_tools": unclear, "recommendations": advice}
 
 
-def audit_permissions(tools=None, scopes=None, detected_stack=None, connected_stack=None):
+def audit_permissions(tools=None, scopes=None, detected_stack=None, connected_stack=None, os_groups=None, sudo_nopasswd=False):
     over, unclear, read_only = [], [], []
     for tool in map(tool_record, tools or []):
+        if is_open_shell(tool["name"]):
+            over.append(open_shell(tool))
+            continue
         kind, matched = classify_tool(tool)
         if kind == "write":
             over.append(excess("tool", tool["name"], matched, tool["hints"].get("readOnlyHint") is True))
@@ -331,6 +410,7 @@ def audit_permissions(tools=None, scopes=None, detected_stack=None, connected_st
         matched = write_word_in_scope(scope)
         if matched:
             over.append(excess("scope", scope[:TEXT_CHARS], matched))
+    over += os_excess(os_groups, sudo_nopasswd)
     return finished_audit(over, unclear, read_only, [connector_id(value) for value in detected_stack or []], {connector_id(value) for value in connected_stack or []},
                           bool(tools or scopes))
 
@@ -338,7 +418,7 @@ def audit_permissions(tools=None, scopes=None, detected_stack=None, connected_st
 def evidence_from(sources):
     found = {}
     for source, text, shown in sources:
-        for identity, matched in connectors_in(text).items():
+        for identity, matched in (connectors_in_env if source == "env" else connectors_in)(text).items():
             seen = found.setdefault(identity, {}).setdefault(source, [])
             label = (shown or matched)[:TEXT_CHARS]
             if label not in seen:
@@ -412,7 +492,10 @@ class WorldModel:
 
     @property
     def connected_stack(self):
-        return [identity for identity in self.detected_stack if not self.stack[identity].keys().isdisjoint(CONNECTED_BY)]
+        return [identity for identity in self.detected_stack if not self.stack[identity].keys().isdisjoint(CONNECTED_BY) or self.reads_local_logs(identity)]
+
+    def reads_local_logs(self, identity):
+        return identity == "linux_host" and not HOST_READERS.isdisjoint(self.stack[identity].get("signal", ()))
 
     @property
     def permission_audit(self):
@@ -485,8 +568,11 @@ class WorldModel:
             self.blind_spots = kept
             self.save()
 
-    def discover(self, tools=None, env_keys=None, signals=None, scopes=None, adapter=None):
-        attached = [tool_record(tool) for tool in tools or []]
+    def replace_os_findings(self, kind, found):
+        self.scan["over"] = [item for item in self.scan["over"] if item["kind"] != kind] + found
+
+    def discover(self, tools=None, env_keys=None, signals=None, scopes=None, adapter=None, os_groups=None, sudo_nopasswd=None):
+        attached, privileges = [tool_record(tool) for tool in tools or []], os_excess(os_groups)
         seen = {"tool": [(tool["name"], tool["name"]) for tool in attached] if tools is not None else None,
                 "tool_description": [(tool["description"], tool["name"]) for tool in attached] if tools is not None else None,
                 "env": [(name, name) for name in env_names(env_keys)] if env_keys is not None else None,
@@ -498,7 +584,12 @@ class WorldModel:
                 self.replace_evidence(source, {identity: by_source[source] for identity, by_source in found.items()})
         if tools is not None or scopes is not None:
             audit = audit_permissions(tools, scopes)
-            self.scan = {"over": audit["over_provisioned"], "unclear": audit["unclassified_tools"], "read_only": audit["read_only_tools"], "examined": bool(tools or scopes)}
+            kept = [item for item in self.scan["over"] if item["kind"] in (OS_GROUP, OS_PRIVILEGE)]
+            self.scan = {"over": audit["over_provisioned"] + kept, "unclear": audit["unclassified_tools"], "read_only": audit["read_only_tools"], "examined": bool(tools or scopes)}
+        if os_groups is not None:
+            self.replace_os_findings(OS_GROUP, privileges)
+        if sudo_nopasswd is not None:
+            self.replace_os_findings(OS_PRIVILEGE, os_excess(sudo_nopasswd=sudo_nopasswd))
         self.discovered_at = now()
         self.save()
         return {"detected_stack": self.described_stack(), "connected_stack": self.connected_stack, "permission_audit": self.permission_audit,
@@ -550,6 +641,8 @@ class WorldModel:
                 step = "Paste or attach a pentest report to start now, or connect a pentest platform read-only."
             elif status == "partial" and mission == "response_planning":
                 step = "It can draft plans for confirmed attacks. Connect an endpoint or identity platform read-only to check targets first."
+            elif not unlock and "host" in self.categories(connected):
+                step = "The host's own logs are not enough for this one: connect a SIEM or EDR read-only, or paste the raw events."
             else:
                 step = f"Connect {', '.join(CONNECTOR_CATALOG[identity]['name'] for identity in unlock)} read-only." if unlock else "Connect a log source read-only, or paste raw events."
             menu.append({"number": number, "mission": mission, "title": title, "status": status, "uses": useful, "unlock_with": unlock, "next": step})
@@ -573,7 +666,7 @@ class WorldModel:
             lines.append(f"- {label}: {cell(', '.join(getattr(self, name))) or 'not stated: ask the operator'}")
         lines += ["", "## Autonomy", "", f"- Tier {self.autonomy_tier}, {AUTONOMY[self.autonomy_tier]}", "- Searches are always read-only, destructive actions are always blocked, and only the operator may raise the tier.", "",
                   "## Permission posture", "", f"- Posture: {audit['posture']}"]
-        lines += [f"- Remove {item['kind']} `{cell(item['name'])}`: {cell(item['reason'])}" for item in audit["over_provisioned"]]
+        lines += [f"- Remove {item['kind'].replace('_', ' ')} `{cell(item['name'])}`: {cell(item['reason'])}" for item in audit["over_provisioned"]]
         lines += [f"- Not connected: {item['name']}. Minimal access: {', '.join(item['minimal_scopes'])}." for item in audit["under_provisioned"]]
         lines += [f"- Unclear, check by hand: `{cell(name)}`" for name in audit["unclassified_tools"]]
         return "\n".join(lines) + "\n"

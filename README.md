@@ -23,7 +23,7 @@ flowchart TD
 
 ## Paste one link
 
-1. Attach read-only access to your logs: a SIEM MCP server, an API key in the environment, or nothing yet.
+1. Attach read-only access to your logs: a SIEM MCP server, an API key in the environment, or nothing yet. On a plain Linux server a shell is enough: it reads the local logs, so triage, hunting, log health and response planning start without a SIEM.
 2. Paste this into your agent:
 
    ```text
@@ -37,7 +37,7 @@ The agent must be able to open the link. If it has no web access, paste the text
 | # | Mission | What you get |
 |---|---|---|
 | 1 | **Gated triage and correlation** | related alerts grouped into incidents; each alert investigated read-only and closed only on positive proof |
-| 2 | **Threat hunting** | eleven hunts written in your own field names; a hunt whose logs are missing is reported as a blind spot |
+| 2 | **Threat hunting** | seventeen hunts, eleven for enterprise logs in your own field names and six for a plain Linux host; a hunt whose logs are missing is reported as a blind spot |
 | 3 | **Detection engineering** | every rule graded A to F, a five-point check before a rule ships, noisy rules made quiet without losing a known attack, and Sigma and native drafts for what is missing |
 | 4 | **SIEM engineering and exposure sweeps** | silent sources, broken parsers with the fields to extract, renamed fields and the rules they broke, late or misdated events, accounts that do not join up, volume spikes; then old keys, over-powered apps, weak MFA and the agent's own permissions |
 | 5 | **Purple-team loop** | every finding from a pentest you already ran (Horizon3.ai NodeZero, Pentera, Atomic Red Team, a manual report) scored: caught, not detected, missed by triage, or not logged. No attack code, so it suits restricted work AI models |
@@ -102,7 +102,7 @@ python3 -m harness soc engineer --rules rules.json --alerts alerts.jsonl --event
 python3 -m harness soc engineer --tune-rule rule.json --fp-rows noise.jsonl --tp-rows attacks.jsonl --benign-rows ordinary.jsonl
 ```
 
-`discover`, `purple`, `heal` and `engineer` keep their documents in `.soc-box/`, which git ignores. Add `--tools tools.json` (an MCP `tools/list` result) so `discover` can audit the tools your agent holds.
+`discover`, `purple`, `heal` and `engineer` keep their documents in `.soc-box/`, which git ignores. Add `--tools tools.json` (an MCP `tools/list` result) so `discover` can audit the tools your agent holds. On a Linux host with no SIEM, run `soc discover --signals journalctl /var/log/auth.log --os-groups $(id -nG)`, naming only the logs you can read.
 
 ## How one alert is decided
 

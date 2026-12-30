@@ -39,7 +39,7 @@ PROMPTS = {
                        "placeholder (own domains, approved partners, egress addresses, automation accounts), then call configure_contract with the finished contract."),
     "soc-onboard": ("Discover the stack, audit your own permissions and offer the missions that can start now.", [("focus", "What the operator cares about most, if known.", False)],
                     "Start as this environment's defensive SOC operator (focus: {focus}). Do not wait for an alert. List every tool attached to you and pass the full definitions to soc_discover, "
-                    "with environment variable names (never values) and any security software you can see. Report in this order: the stack, the permissions that are too wide and why that is a risk, "
+                    "with environment variable names (never values) and any security software you can see. On a plain Linux host no SIEM is needed: read the local logs, name the ones you could read as signals (journalctl, ss, /var/log/auth.log), and pass os_groups and sudo_nopasswd. Report in this order: the stack, the permissions that are too wide and why that is a risk, "
                     "the platforms you can see but not read, with the exact least-privilege setup, what each unlocks and its drawbacks. Ask only the returned onboarding questions. Record confirmed answers with "
                     "update_world_model. Then show the unlock menu and ask which mission to start. Everything stays read-only."),
     "proactive-hunt": ("Plan and run read-only threat hunts for this environment.", [("focus", "A hunt id or topic; default: every hunt that can run.", False)],

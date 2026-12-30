@@ -384,6 +384,25 @@ class HttpTests(unittest.TestCase):
             for operation in methods.values():
                 self.assertEqual([item["name"] for item in operation.get("parameters", [])], re.findall(r"\{(\w+)\}", path))
 
+    def test_linux_host_arguments_over_http(self):
+        with serving(raw_box()) as server:
+            schemas = {path: ask(server, "GET", "/openapi.json")[1]["paths"][path]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
+                       for path in ("/v1/soc/discover", "/v1/soc/permissions/audit", "/v1/soc/siem/health")}
+            status, found, _ = ask(server, "POST", "/v1/soc/discover", {"tools": [{"name": "Bash"}], "env_keys": ["AWS_CA_BUNDLE"], "signals": ["journalctl"], "os_groups": ["lxd"], "sudo_nopasswd": True})
+            audited = ask(server, "POST", "/v1/soc/permissions/audit", {"tools": [{"name": "query_events"}], "os_groups": ["wheel"], "sudo_nopasswd": False})[1]
+            health = ask(server, "POST", "/v1/soc/siem/health", {"sources": [{"name": "blocks", "cadence": "event_driven", "last_event": "2026-11-01T00:00:00Z"}], "as_of": "2026-11-05T00:00:00Z"})[1]
+            refused = [ask(server, "POST", "/v1/soc/permissions/audit", body)[0] for body in ({"os_groups": "docker"}, {"sudo_nopasswd": "yes"})]
+        for path in ("/v1/soc/discover", "/v1/soc/permissions/audit"):
+            self.assertLessEqual({"os_groups", "sudo_nopasswd"}, set(schemas[path]))
+        self.assertEqual(schemas["/v1/soc/siem/health"]["sources"]["items"]["properties"]["cadence"]["enum"], ["continuous", "event_driven"])
+        self.assertEqual((status, found["connected_stack"]), (200, ["linux_host"]))
+        self.assertEqual([item["name"] for item in found["permission_audit"]["over_provisioned"]], ["Bash", "lxd", "NOPASSWD sudo"])
+        self.assertEqual([item["name"] for item in audited["over_provisioned"]], ["wheel"])
+        self.assertEqual((health["grade"], len(health["notes"]), refused), ("A", 1, [400, 400]))
+
+    def test_openapi_stays_within_thirty_operations(self):
+        self.assertLessEqual(sum(route.in_openapi for route in ROUTES), 30)
+
     def test_a_case_from_start_to_verdict(self):
         with serving(raw_box()) as server:
             for alert_id, action in (("SAAS-1001", "escalate_tp"), ("SAAS-1002", "auto_close")):

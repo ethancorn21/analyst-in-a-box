@@ -555,11 +555,12 @@ Time isolates mutants; renaming is a second layer. Shared accounts (`root`), pla
 | File | Function or class | Purpose |
 |---|---|---|
 | `world.py` | `CONNECTOR_CATALOG`, `MISSIONS`, `CATEGORIES` | the platforms it knows, with setup, scopes and drawbacks; the missions of the unlock menu that need a platform |
-| `world.py` | `connectors_in`, `connector_id` | whole-word platform matching, longest name first |
+| `world.py` | `connectors_in`, `connectors_in_env`, `connector_id` | whole-word platform matching, longest name first. A bare `AWS_` variable counts only when it is a sign-in name, not a setting such as `AWS_CA_BUNDLE` |
 | `world.py` | `audit_permissions`, `classify_tool`, `write_word_in_name`, `write_word_in_scope` | which tools and scopes can change something |
+| `world.py` | `is_open_shell`, `os_excess`, `ROOT_GROUPS` | general shells, operating system groups that lead to root, and passwordless sudo |
 | `world.py` | `WorldModel` | what is known, saved as JSON and Markdown; `discover`, `update`, `unlock_menu`, `onboarding_questions`, `render_markdown` |
 | `soc.py` | `correlate_incidents`, `Ignored` | connected alerts, minus values that everyone shares |
-| `soc.py` | `HUNT_PLAYBOOKS`, `plan_hunts`, `record_hunt` | hunts in the contract's field names; a hit becomes an alert, and a clean result needs a control search |
+| `soc.py` | `HUNT_PLAYBOOKS`, `plan_hunts`, `record_hunt` | hunts in the contract's field names, and six Linux host hunts that need no SIEM; a hit becomes an alert, and a clean result needs a control search |
 | `soc.py` | `draft_detection` | refuse writes, build the rule record and its YAML |
 | `soc.py` | `RESPONSE_ACTIONS`, `draft_response_plan` | known actions only, one explicit target each, never executable |
 | `purple.py` | `assess_finding`, `Finding`, `Telemetry`, `Triage` | one finding to a status and a task |
@@ -572,7 +573,7 @@ Time isolates mutants; renaming is a second layer. Shared accounts (`root`), pla
 | `engineer.py` | `validate_rule`, `Review`, `exclusion_risks` | one rule through five checks |
 | `engineer.py` | `audit_rules`, `Audited`, `mark_duplicates`, `priority_fixes` | a grade and status for every rule, and what to fix first |
 | `engineer.py` | `suggest_rule_tuning`, `Tuner`, `Candidate` | exact exclusions that lose no known attack, each with its backtest and plan |
-| `engineer.py` | `audit_siem_health`, `Pipeline`, `rename_field` | six pipeline failure modes, and rule text moved to a renamed field |
+| `engineer.py` | `audit_siem_health`, `Pipeline`, `rename_field` | six pipeline failure modes, and rule text moved to a renamed field. `cadence_of` tells event-driven logs from continuous ones, so a quiet firewall log gets a note and not an F |
 | `engineer.py` | `soc_grade`, `grade_of` | five pillars to one grade |
 | `engineer.py` | `render_detection_health`, `render_siem_health`, `render_soc_grade` | the three Markdown reports |
 | all | `WorldError`, `SocError`, `PurpleError`, `HealError`, `EngineerError` | bad input |

@@ -1146,7 +1146,11 @@ NOT_MEASURED = "not measured"
 DROP_SHARE, SPIKE_TIMES, PARSE_SHARE, EMPTY_SHARE, DOMINANT_SHARE = 0.30, 3.0, 0.20, 0.30, 0.60
 MIN_VOLUME_EVENTS, FUTURE_SLACK = 20, timedelta(minutes=5)
 CUT_LENGTHS, MIN_CUT_CHARS = (1024, 2048, 4096), 32
-SOURCE_KEYS = {"name", "enabled", "last_event", "daily_events", "baseline_daily_events", "expected"}
+SOURCE_KEYS = {"name", "enabled", "last_event", "daily_events", "baseline_daily_events", "expected", "cadence"}
+CONTINUOUS, EVENT_DRIVEN = CADENCES = ("continuous", "event_driven")
+EVENT_DRIVEN_NAME = re.compile(r"(?<![a-z0-9])(?:ufw|fail2ban)(?![a-z0-9])")
+EVENT_DRIVEN_NAMES = {"audit_alerts", "ids", "ips", "ids_alerts", "ips_alerts", "firewall_blocks", "waf_blocks"}
+QUIET_NOTE = "event-driven source: quiet window may be normal; verify with a canary/test event if unsure"
 CORE_CONCEPTS = {"event type", "principal", "asset", "origin"}
 RAW_FIELDS = ("message", "raw", "_raw", "event.original", "@rawstring")
 PARSE_ERROR_KEYS = {"parseerror", "parsererror", "parsingerror"}
@@ -1163,7 +1167,19 @@ def readable_source(given):
     for name in ("daily_events", "baseline_daily_events"):
         if given.get(name) is not None and (not heal.is_number(given[name]) or given[name] < 0):
             raise EngineerError(f"source {str(given['name'])[:60]}: {name} must be a number of 0 or more")
-    return {**given, "name": one_line(given["name"], SHOWN)}
+    return {**given, "name": one_line(given["name"], SHOWN), "cadence": cadence_of(given)}
+
+
+def cadence_of(source):
+    stated = source.get("cadence")
+    if stated in (None, ""):
+        name = lowered(str(source["name"]))
+        stem = re.sub(r"[\s-]+", "_", name.rpartition("/")[2].removesuffix(".log"))
+        return EVENT_DRIVEN if EVENT_DRIVEN_NAME.search(name) or stem in EVENT_DRIVEN_NAMES else CONTINUOUS
+    cadence = lowered(str(stated)).replace("-", "_")
+    if cadence not in CADENCES:
+        raise EngineerError(f"source {str(source['name'])[:60]}: cadence must be {' or '.join(CADENCES)}")
+    return cadence
 
 
 def parse_failed(row):
@@ -1206,7 +1222,7 @@ class Pipeline:
         self.names = {**{key: item["name"] for key, item in self.sources.items()}}
         for key, rows in self.sample.by_source.items():
             self.names.setdefault(key, source_of(rows[0]) or "unnamed source")
-        self.issues = []
+        self.issues, self.quiet = [], {}
         for step in (self.find_silence, self.find_parser_failures, self.find_drift, self.find_timing, self.find_normalization, self.find_volume):
             step()
 
@@ -1221,20 +1237,32 @@ class Pipeline:
         for key, item in self.sources.items():
             if item.get("expected") is False:
                 continue
-            problem = self.silence(item)
+            problem = self.fault(item)
+            quiet = None if problem else self.quietness(item)
+            if quiet and item["cadence"] == EVENT_DRIVEN:
+                self.quiet[key] = f"{quiet[1]} {QUIET_NOTE}"
+            problem = problem or (quiet if item["cadence"] == CONTINUOUS else None)
             if problem:
                 severity, detail = problem
                 self.report(severity, SILENT, item["name"], detail, "Check the collector, its credential and its audit setting, restore the feed, then prove that new events arrive.", self.rules_on(key), heal.TELEMETRY)
 
-    def silence(self, item):
+    def fault(self, item):
         if item.get("enabled") is False:
-            return CRITICAL if item.get("expected") else HIGH, "The source is turned off."
-        daily, baseline, last = item.get("daily_events"), item.get("baseline_daily_events"), item.get("last_event")
-        if last not in (None, ""):
-            try:
-                age = self.as_of - parse_time(last)
-            except (ValueError, OverflowError, OSError):
-                return MEDIUM, f"Its last event time {one_line(last, 60)!r} cannot be read, so nobody can tell whether it is alive."
+            return CRITICAL if item.get("expected") or item["cadence"] == EVENT_DRIVEN else HIGH, "The source is turned off."
+        if item.get("last_event") not in (None, "") and self.age(item) is None:
+            return MEDIUM, f"Its last event time {one_line(item['last_event'], 60)!r} cannot be read, so nobody can tell whether it is alive."
+        return None
+
+    def age(self, item):
+        try:
+            return self.as_of - parse_time(item["last_event"])
+        except (ValueError, OverflowError, OSError):
+            return None
+
+    def quietness(self, item):
+        daily, baseline = item.get("daily_events"), item.get("baseline_daily_events")
+        if item.get("last_event") not in (None, ""):
+            age = self.age(item)
             if age > self.stale:
                 return CRITICAL, f"No event for {age.total_seconds() / 3600:.0f} hours; the limit is {self.stale.total_seconds() / 3600:g}."
         elif item.get("expected") or "last_event" in item:
@@ -1445,6 +1473,8 @@ def penalized(issues):
 
 def is_measured(pipeline, key, issues):
     item = pipeline.sources.get(key, {})
+    if item.get("cadence") == EVENT_DRIVEN and item.get("last_event") in (None, "") and not (item.get("daily_events") or item.get("baseline_daily_events")):
+        return bool(issues or pipeline.sample.by_source.get(key))
     return bool(issues or pipeline.sample.by_source.get(key) or item.get("last_event") not in (None, "") or item.get("daily_events") is not None)
 
 
@@ -1454,7 +1484,8 @@ def source_grades(pipeline):
         mine = [item for item in pipeline.issues if lowered(item["source"]) == key or key in map(lowered, item.get("sources", ()))
                 or key in [part.strip() for part in lowered(item["source"]).split(",")]]
         score = float(penalized(mine)) if is_measured(pipeline, key, mine) else None
-        graded.append({"source": name, "grade": NOT_MEASURED if score is None else grade_of(score), "score": score, "sampled_events": len(pipeline.sample.by_source.get(key, ())), "issues": sorted({item["category"] for item in mine})})
+        graded.append({"source": name, "grade": NOT_MEASURED if score is None else grade_of(score), "score": score, "sampled_events": len(pipeline.sample.by_source.get(key, ())), "issues": sorted({item["category"] for item in mine}),
+                       "note": pipeline.quiet.get(key)})
     return sorted(graded, key=lambda item: (item["score"] is None, item["score"] or 0, item["source"]))
 
 
@@ -1480,6 +1511,7 @@ def audit_siem_health(sources=None, events=None, rules=None, contract="", as_of=
     skipped = [name for name, given in (("sources", listed), ("events", rows)) if not given]
     report = {"grade": grade_of(score), "score": score, "as_of": iso(clock), "counts": {category: sum(item["category"] == category for item in issues) for category in CATEGORIES}, "sources": graded,
               "issues": issues, "impacted_rules": sorted({rule for item in issues for rule in item["impacted_rules"]}), "not_checked": skipped,
+              "notes": [{"source": item["source"], "note": item["note"]} for item in graded if item["note"]],
               "unmeasured_sources": [item["source"] for item in graded if item["score"] is None and pipeline.sources[lowered(item["source"])].get("expected") is not False],
               "ignored_source_keys": sorted({one_line(key, 60) for item in listed for key in item if key not in SOURCE_KEYS})}
     return {**report, "markdown": render_siem_health(report)}
@@ -1489,6 +1521,7 @@ NOT_CHECKED = {"sources": "No source list was given: silent feeds and changes in
 
 
 def unmeasured_notes(report):
+    yield from (f"- Quiet, not counted as broken: {cell(item['source'])}. {cell(item['note'])}." for item in report["notes"])
     if report["unmeasured_sources"]:
         yield f"- Not measured, so not graded: {cell(', '.join(report['unmeasured_sources']))}. Give last_event or daily_events, or sample events."
     if report["ignored_source_keys"]:
