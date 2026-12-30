@@ -4,7 +4,8 @@
 
 | Your task | Do this |
 |---|---|
-| Triage an alert now, with the tools you already have | read [`SKILL.md`](SKILL.md) and follow it; you do not need the rest of this file |
+| Act as the SOC now: discover, triage, hunt, tune, plan, with the tools you already have | read [`SKILL.md`](SKILL.md) and follow it; you do not need the rest of this file |
+| Let software do the discovery, permission audit, hunts and purple-team scoring | [SOC operations](#soc-operations) below |
 | Let software check your closes, or serve other agents | [Instant gated triage](#instant-gated-triage) below |
 | Set up unattended triage for an organization | both phases below, in order |
 
@@ -24,7 +25,7 @@ flowchart LR
 
 | You have | Run | Then |
 |---|---|---|
-| A shell | `python3 -m harness gate --contract <contract.md> < case.json` | obey `action`; exit 0 only for `auto_close`. `case.json` is shown in `SKILL.md`, Step 0 D |
+| A shell | `python3 -m harness gate --contract <contract.md> < case.json` | obey `action`; exit 0 only for `auto_close`. `case.json` is shown in `SKILL.md`, section D |
 | An MCP client | `python3 -m harness mcp` | `start_case`, `record_evidence` for each search, `evaluate_gates`, `submit_verdict` |
 | HTTP only | `python3 -m harness serve` | the same operations under `/v1/cases`, described at `/openapi.json`; or one `POST /v1/gate` |
 
@@ -37,6 +38,40 @@ flowchart LR
 - Anyone who can reach the server can set its contract, and so decide which domains count as yours. A `contract` inside a `gate` or `POST /v1/gate` input also replaces the configured one. Give access only to agents you trust.
 
 Instant use is supervised use: until phase 1 has measured the error rate here, a person reads every `auto_close`.
+
+# SOC operations
+
+```mermaid
+flowchart LR
+    T["Your tool list, variable names, signals"] --> D["soc_discover"]
+    D --> M["Unlock menu, permission audit, questions"]
+    M --> W[("World model in --state-dir")]
+    W --> C["correlate_incidents"]
+    W --> H["plan_hunts, then record_hunt"]
+    P["Finished pentest findings"] --> A["assess_purple_finding"]
+    A --> R["draft_detection, or a logging or contract fix"]
+    C --> S["start_case to submit_verdict"]
+    H -->|"a hit"| S
+    S -->|escalate_tp| X["draft_response_plan: a person approves"]
+```
+
+| MCP tool | HTTP route | Command line |
+|---|---|---|
+| `soc_discover` | `POST /v1/soc/discover` | `python3 -m harness soc discover --tools tools.json --signals ...` |
+| `audit_permissions` | `POST /v1/soc/permissions/audit` | part of `soc discover` |
+| `get_world_model`, `update_world_model` | `GET`, `PUT /v1/soc/world` | files in `.soc-box/` |
+| `correlate_incidents` | `POST /v1/soc/correlate` | `python3 -m harness soc correlate --alerts <file>` |
+| `plan_hunts`, `record_hunt` | `POST /v1/soc/hunts/plan`, `POST /v1/soc/hunts` | `python3 -m harness soc hunts` |
+| `assess_purple_finding`, `purple_summary` | `POST /v1/soc/purple/assess`, `GET /v1/soc/purple/summary` | `python3 -m harness soc purple --findings <file>` |
+| `draft_detection` | `POST /v1/soc/detections` | |
+| `draft_response_plan` | `POST /v1/soc/response-plans` | |
+
+- **Pass full tool definitions** (name, description, annotations) to `soc_discover`. The box cannot see your other tools. Send environment variable **names** only; the box drops anything after `=`.
+- **Connected means a tool is attached for it**, or the operator said so. A variable or a signal only shows that a platform exists.
+- **Only record what the operator confirmed** with `update_world_model`. The box stores the autonomy tier but does not act on it: the gates and the approval step apply at every tier. The gates read own domains from the adapter contract, so set them there too.
+- **Purple-team findings must come from an authorized test that has finished.** Pass every search, failed ones included. With no working search the status is `NOT_ASSESSED`, which counts in no rate: a failed search proves nothing.
+- **Nothing here acts.** Rules stay drafts, and every response plan has `approval_required: true`.
+- With `--state-dir`, the box keeps `world-model.json`, `hunts.jsonl`, `detections.jsonl`, `response_plans.jsonl` and `purple.jsonl`, and writes `world-model.md`, `coverage-map.md`, `known-good.md` and `purple-team.md` for other agents to read. They describe your weak spots: keep them private.
 
 # Unattended triage in two phases
 

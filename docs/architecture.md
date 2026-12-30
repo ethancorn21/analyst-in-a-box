@@ -1,6 +1,8 @@
 # analyst-in-a-box: how it works
 
-**It tests whether an AI can be trusted to close security alerts.** You give it alerts your team has already resolved. The AI investigates each one again without seeing the answer, and you get a score: how many real attacks it would have closed, and how many harmless alerts it would have passed to a person.
+**It is a defensive SOC that any AI agent can run, and a test of whether that AI can be trusted to close security alerts.** Section 7 covers the SOC part: discovery, hunts, purple-team checks and response drafts. The sections before it cover the test and the close checks.
+
+**The test.** You give it alerts your team has already resolved. The AI investigates each one again without seeing the answer, and you get a score: how many real attacks it would have closed, and how many harmless alerts it would have passed to a person.
 
 The same AI and the same checks can also decide live alerts, one at a time (`triage`) or around the clock (`watch`, section 5). Either way the tool only reads your logs and prints a decision. It changes nothing in your systems, and there is no database, no screen and nothing to install beyond Python. It translates between any log tool and any AI. Other AI agents can use the same checks through a single instruction file (`SKILL.md`), an MCP server, an HTTP server or a one-shot command (section 6).
 
@@ -72,15 +74,15 @@ It closes all 6, so it misses the 3 attacks, and the second look reopens those 3
 
 ## 5. The translation layer
 
-```text
- your alerts            this tool                                      any AI
- (JSON)  ---------->  alert + data guide + instructions  ---------->  openai, anthropic, bedrock,
-                              ^        |                               gemini, or a command-line AI (cli)
-                              |        v                                      |
- any log tool  <------  guarded search: read-only,     <---- search ----------+
- (cmd:, jsonl:,         time limit, row limit           ---- rows ----------->|
-  module:Class)                                                               |
- your tools    <------  Decision JSON, one line per alert  <---- verdict -----+
+```mermaid
+flowchart LR
+    AL["Your alerts, as JSON"] --> T["This tool: alert, data guide, instructions"]
+    T --> AI["Any AI: openai, anthropic, bedrock, gemini or a command-line AI"]
+    AI -->|search| G["Guarded search: read-only, time limit, row limit"]
+    G <--> LOG[("Any log tool: cmd:, jsonl:, module:Class")]
+    G -->|rows| AI
+    AI -->|verdict| D["Decision JSON, one line per alert"]
+    D --> YT["Your tools"]
 ```
 
 | Command | What it does |
@@ -152,7 +154,44 @@ flowchart TD
 
 A decision is final. Submitting again, or opening a decided alert, is refused, so an agent cannot retry until a close gets through. Agents can test a proposal first with `evaluate_gates`; a proposal they then change is still judged on the same rows.
 
-## 7. What is not automatic yet
+## 7. The SOC missions
+
+```mermaid
+flowchart TD
+    IN["Tool list, variable names, signals"] --> WO["world.py: platform catalog, permission audit, world model"]
+    WO --> DOC["world-model.md, coverage-map.md, known-good.md"]
+    WO --> SO["soc.py"]
+    CT["Adapter contract"] --> SO
+    SO --> I["Incidents from alerts"]
+    SO --> HU["Hunt plans and results"]
+    SO --> DR["Rule drafts, checked read-only"]
+    SO --> RP["Response plans, always waiting for a person"]
+    FI["Pentest findings"] --> PU["purple.py"]
+    EV["Searches, alerts, decisions"] --> PU
+    PU --> ST["Status, next task and purple-team.md"]
+    PU -->|"nothing was logged"| WO
+```
+
+None of this asks a model: the outside agent does the thinking, and the software keeps the facts and the rules.
+
+| Question | How the software answers it |
+|---|---|
+| Is this platform here? | whole-word matches in tool names, variable names and signals, so `SENTINELONE_TOKEN` is never read as Microsoft Sentinel |
+| Can the agent read from it? | only if a tool is attached for it, the box's own adapter reaches it, or the operator says so |
+| Is this tool too powerful? | its destructive label, then its name, then its read-only label, then its description. A read-only label cannot excuse a name such as `delete_host` |
+| Do these alerts belong together? | they share a specific entity and are no further apart than the window. Generic values and the corporate egress never link |
+| Can this hunt run? | a connected source logs that kind of activity and the contract names its fields. Otherwise it is a blind spot |
+| Did we see the pentest step? | rows and alerts with the same entity in the same minutes, then what triage decided |
+
+| Purple-team status | Logged | Alert fired | Triage |
+|---|---|---|---|
+| `DETECTED_AND_CAUGHT` | yes | yes | escalated |
+| `DETECTED_BUT_MISSED` | yes | yes | closed |
+| `LOGGED_NOT_DETECTED` | yes | no | |
+| `BLIND_SPOT_UNLOGGED` | no, and a search worked | no | |
+| `NOT_ASSESSED` | unknown, or the alert has no decision yet | | left out of the rates it cannot answer |
+
+## 8. What is not automatic yet
 
 | You still have to | Today |
 |---|---|
@@ -162,10 +201,11 @@ A decision is final. Submitting again, or opening a decided alert, is refused, s
 | Choose an AI | edit `config/models.json` and add its credentials |
 | Run it continuously | `watch` is the loop; you write the command that lists new alerts, and a supervisor or cron keeps it running |
 | Act on a decision | `--on-decision` hands it to your own command |
+| Connect a platform, enable a rule, run a response step | the box writes the instructions or the draft; a person does it |
 
 If the AI cannot be reached, every alert goes to a person, so the score shows 0 missed attacks. Check the error count (`backend-err`) before trusting a result.
 
-## 8. Codebase map
+## 9. Codebase map
 
 ![Where each job lives in the code](diagrams/codebase.svg)
 
@@ -180,7 +220,7 @@ analyst-in-a-box/
 ├── benchmarks/       corpus generator, importers, report
 ├── tests/            unittest suite
 ├── docs/             this file and the diagram generator
-├── SKILL.md          the whole analyst in one file, for any AI agent
+├── SKILL.md          the whole SOC operator in one file, for any AI agent
 └── AGENTS.md         runbook for an agent setting it up
 ```
 
@@ -190,10 +230,10 @@ The rest of this page is for people changing the code. The diagrams are generate
 
 | Module | Imports |
 |---|---|
-| `__main__` | `adapter`, `audit`, `box_session`, `clock`, `gates`, `http_server`, `integrity`, `mcp_server`, `models`, `mutate`, `policy`, `probe`, `runner`, `scorer`, `skeptic`, `staged`, `verify`, `watch` |
+| `__main__` | `adapter`, `audit`, `box_session`, `clock`, `gates`, `http_server`, `integrity`, `mcp_server`, `models`, `mutate`, `policy`, `probe`, `purple`, `runner`, `scorer`, `skeptic`, `staged`, `verify`, `watch` |
 | `adapter` | `clock`, `query` |
 | `audit` | `adapter`, `clock`, `frame`, `models`, `runner` |
-| `box_session` | `adapter`, `audit`, `clock`, `dossier`, `gates`, `policy`, `probe`, `query`, `runner`, `schema`, `staged`, `verify`, `watch` |
+| `box_session` | `adapter`, `audit`, `clock`, `dossier`, `gates`, `policy`, `probe`, `purple`, `query`, `runner`, `schema`, `soc`, `staged`, `verify`, `watch`, `world` |
 | `dossier` | `frame`, `runner`, `schema` |
 | `gates` | `adapter`, `clock`, `integrity`, `policy`, `query`, `schema` |
 | `http_server` | `box_session` |
@@ -202,12 +242,15 @@ The rest of this page is for people changing the code. The diagrams are generate
 | `mutate` | `adapter`, `clock`, `probe`, `query`, `runner`, `schema`, `scorer` |
 | `policy` | `miniyaml` |
 | `probe` | `adapter`, `clock`, `query`, `schema` |
+| `purple` | `adapter`, `clock`, `dossier`, `gates`, `integrity`, `policy`, `query`, `runner`, `soc` |
 | `runner` | `clock`, `frame`, `models`, `verify` |
 | `scorer` | `clock` |
 | `skeptic` | `frame`, `models` |
+| `soc` | `adapter`, `clock`, `dossier`, `gates`, `runner`, `schema`, `world` |
 | `staged` | `clock`, `dossier`, `models`, `runner`, `verify` |
 | `verify` | `gates`, `integrity`, `models`, `policy` |
 | `watch` | `adapter`, `audit`, `clock`, `models`, `runner`, `scorer` |
+| `world` | `clock`, `dossier`, `schema`, `watch` |
 
 `clock`, `frame`, `integrity`, `miniyaml`, `query`, `schema` import no other harness module.
 
@@ -254,6 +297,7 @@ Run as `python3 -m harness <command>`.
 | `gate` | `cmd_gate` | rule on one decision given as JSON; exit 0 only for `auto_close`, 1 for an escalation, 2 for bad input |
 | `mcp` | `cmd_mcp`, `run_box` | serve the box to an MCP client over stdio |
 | `serve` | `cmd_serve`, `run_box` | serve the box over HTTP with an OpenAPI description |
+| `soc discover`, `soc correlate`, `soc hunts`, `soc purple` | `cmd_soc_discover`, `cmd_soc_correlate`, `cmd_soc_hunts`, `cmd_soc_purple` | the SOC missions from a shell, with no model |
 | `validate` | `cmd_validate` | check an export for leaked answers and coverage |
 | `schema` | `cmd_schema` | list what an adapter can discover about its data |
 | `probe` | `cmd_probe` | check an adapter and a contract's example query, draft a contract; exit 1 on a problem |
@@ -267,6 +311,7 @@ Run as `python3 -m harness <command>`.
 | `build_verifier`, `chosen_gates` | assemble integrity, gates, policy and skeptic from the flags |
 | `recorded_proposal`, `replay_closes`, `report_closes`, `write_replayed`, `breach_code` | shared by `check-policy` and `check-gates` |
 | `box_contract`, `bearer_token` | contract and token for `gate`, `mcp` and `serve` |
+| `soc_box`, `existing_state`, `read_items`, `print_result` | shared by the `soc` commands |
 | `staged_parts`, `run_staged` | build the investigator and judge clients, run `replay --engine staged` |
 | `alerts_in`, `read_triage_input`, `cleaned` | read live alerts from a file or stdin, drop disposition fields |
 | `deliver`, `attempt`, `run_hook`, `queue_record`, `open_trace`, `append_line`, `check_appendable` | print a decision, then trace, queue and hook it; a failure there is a warning |
@@ -429,6 +474,23 @@ Time isolates mutants; renaming is a second layer. Shared accounts (`root`), pla
 | `mcp_server.py` | `read_message`, `write_message` | line and `Content-Length` framing, detected per message and mirrored in the reply |
 | `http_server.py` | `BoxServer`, `Handler` | loopback by default, bearer token, Host check, body limits |
 | `http_server.py` | `ROUTES`, `openapi` | the routes, and the OpenAPI 3.1 document built from them |
+
+#### SOC missions: `world.py`, `soc.py`, `purple.py`
+
+| File | Function or class | Purpose |
+|---|---|---|
+| `world.py` | `CONNECTOR_CATALOG`, `MISSIONS`, `CATEGORIES` | the platforms it knows, with setup, scopes and drawbacks; the six missions |
+| `world.py` | `connectors_in`, `connector_id` | whole-word platform matching, longest name first |
+| `world.py` | `audit_permissions`, `classify_tool`, `write_word_in_name`, `write_word_in_scope` | which tools and scopes can change something |
+| `world.py` | `WorldModel` | what is known, saved as JSON and Markdown; `discover`, `update`, `unlock_menu`, `onboarding_questions`, `render_markdown` |
+| `soc.py` | `correlate_incidents`, `Ignored` | connected alerts, minus values that everyone shares |
+| `soc.py` | `HUNT_PLAYBOOKS`, `plan_hunts`, `record_hunt` | hunts in the contract's field names; a hit becomes an alert, and a clean result needs a control search |
+| `soc.py` | `draft_detection` | refuse writes, build the rule record and its YAML |
+| `soc.py` | `RESPONSE_ACTIONS`, `draft_response_plan` | known actions only, one explicit target each, never executable |
+| `purple.py` | `assess_finding`, `Finding`, `Telemetry`, `Triage` | one finding to a status and a task |
+| `purple.py` | `gather_evidence` | search the connected SIEM for a finding, through the same read-only guard |
+| `purple.py` | `purple_summary`, `render_purple` | rates over what could be answered, and `purple-team.md` |
+| all | `WorldError`, `SocError`, `PurpleError` | bad input |
 
 #### Delayed audit: `audit.py`
 

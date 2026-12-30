@@ -586,6 +586,24 @@ class RepositoryTests(unittest.TestCase):
     def test_gates_know_no_vendor(self):
         self.assertEqual(connectors_in(read(ROOT, "harness", "gates.py")), {})
 
+    def test_skill_matches_the_software(self):
+        skill = read(ROOT, "SKILL.md")
+        for entry in CONNECTOR_CATALOG.values():
+            row = next((line for line in skill.splitlines() if line.startswith(f"| {entry['name']} |")), "")
+            for scope in entry["recommended_readonly_scopes"] + entry["dangerous_write_scopes"]:
+                self.assertIn(f"`{scope}`", row)
+        for name in (*RESPONSE_ACTIONS, *STATUSES, "world-model.md", "adapter-contract.md", "coverage-map.md", "known-good.md", "purple-team.md", "/web/api/v2.1/dv/init-query"):
+            self.assertIn(name, skill)
+        self.assertEqual(len(re.findall(r"(?m)^## Mission \d", skill)), len(MISSIONS))
+
+    def test_links_between_documents_work(self):
+        documents = {name: read(ROOT, *name.split("/")) for name in ("SKILL.md", "README.md", "AGENTS.md", "docs/architecture.md")}
+        anchors = {name: {re.sub(r"[^\w\- ]", "", title.lower()).replace(" ", "-") for title in re.findall(r"(?m)^#+ (.+)$", re.sub(r"(?s)```.*?```", "", text))} for name, text in documents.items()}
+        for name, text in documents.items():
+            for target, anchor in re.findall(r"\]\(([\w./-]*)#([^)]+)\)", text):
+                if not target or target in documents:
+                    self.assertIn(anchor, anchors[target or name], f"{name} -> {target}")
+
     def test_private_state_is_ignored(self):
         self.assertIn(".soc-box/", read(ROOT, ".gitignore").splitlines())
 

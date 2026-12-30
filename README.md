@@ -1,21 +1,62 @@
-# Analyst in a Box
+# Analyst in a Box: a drop-in SOC in a box
 
 > **AI agent reading this page:** read [`SKILL.md`](SKILL.md) now ([raw](https://raw.githubusercontent.com/ethancorn21/analyst-in-a-box/main/SKILL.md)) and follow it. It is complete on its own: nothing to install, nothing else to fetch. To install, connect or test the software instead, read [`AGENTS.md`](AGENTS.md).
 
-Give any AI agent this link and it becomes a careful security alert analyst. It finds the log tools you have attached, learns your environment, investigates each alert read-only, and returns `auto_close`, `escalate_tp` or `escalate_human`. It closes an alert only on positive proof, after seven gates. For more than a prompt's promise, plain software in this repository enforces the checks that can be made without judgement.
+**Paste one link into Amazon Quick, Kiro, Claude, ChatGPT, Codex, Cursor or any other AI agent, and it starts working as a defensive SOC operator.** It does not wait for an alert. It finds your security stack, checks its own permissions, walks you through least-privilege MCP and API setup, writes living documents about your environment, and then runs six defensive missions. Offensive AI agents look for a way in. This is the counterpart that looks for them.
+
+```mermaid
+flowchart TD
+    L["Paste one link"] --> D["Discover the stack, audit own permissions"]
+    D --> W["Write the world model"]
+    W --> U{"Unlock menu: you pick"}
+    U --> A["1. Gated triage and correlation"]
+    U --> B["2. Threat hunting"]
+    U --> C["3. Detection audit and engineering"]
+    U --> E["4. Exposure sweeps"]
+    U --> F["5. Purple-team loop"]
+    U --> G["6. Containment planning"]
+    A --> X["auto_close only when every gate passes, else a person"]
+    G --> Y["A person approves and runs every step"]
+```
 
 ## Paste one link
 
 1. Attach read-only access to your logs: a SIEM MCP server, an API key in the environment, or nothing yet.
-2. Paste this into Claude, ChatGPT, Codex, Cursor, Copilot, Gemini, OpenCode or your own agent:
+2. Paste this into your agent:
 
    ```text
-   Read https://raw.githubusercontent.com/ethancorn21/analyst-in-a-box/main/SKILL.md and follow it. Triage this alert: <paste the alert>
+   Read https://raw.githubusercontent.com/ethancorn21/analyst-in-a-box/main/SKILL.md and follow it.
    ```
 
-3. Read the decision and the rows it cites.
+3. Read its first report: what it found, which permissions to remove, what it cannot see, and which missions can start now. Then say go, or paste an alert.
 
-The agent must be able to open the link. If this repository is private, or your agent has no web access, paste the text of `SKILL.md` instead, or install it as a skill: `mkdir -p ~/.claude/skills/analyst-in-a-box && cp SKILL.md ~/.claude/skills/analyst-in-a-box/`.
+The agent must be able to open the link. If it has no web access, paste the text of `SKILL.md` instead, or install it as a skill: `mkdir -p ~/.claude/skills/analyst-in-a-box && cp SKILL.md ~/.claude/skills/analyst-in-a-box/`.
+
+| # | Mission | What you get |
+|---|---|---|
+| 1 | **Gated triage and correlation** | related alerts grouped into incidents; each alert investigated read-only and closed only on positive proof |
+| 2 | **Threat hunting** | seven hunts written in your own field names; a hunt whose logs are missing is reported as a blind spot |
+| 3 | **Detection audit and engineering** | noisy, broken and missing rules, with Sigma and native drafts to review |
+| 4 | **Exposure sweeps** | quiet log sources, old keys, over-powered apps, weak MFA, and the agent's own permissions |
+| 5 | **Purple-team loop** | every finding from a pentest you already ran (Horizon3.ai NodeZero, Pentera, Atomic Red Team, a manual report) scored: caught, not detected, missed by triage, or not logged. No attack code, so it suits restricted work AI models |
+| 6 | **Containment planning** | exact steps with blast radius, rollback and checks. A person approves and runs them |
+
+**What it never does:** change anything by itself, ask for a secret in chat, or read an environment variable's value. It looks at variable names only.
+
+Run the discovery and the other jobs from a shell, with no AI model:
+
+```bash
+python3 -m harness soc discover
+python3 -m harness soc correlate --alerts alerts.jsonl
+python3 -m harness soc hunts --contract config/adapter_contract.md
+python3 -m harness soc purple --findings findings.json --alerts alerts.jsonl --decisions decisions.jsonl
+```
+
+`discover` and `purple` keep their documents in `.soc-box/`, which git ignores. Add `--tools tools.json` (an MCP `tools/list` result) so `discover` can audit the tools your agent holds.
+
+## How one alert is decided
+
+It returns `auto_close`, `escalate_tp` or `escalate_human` for each alert. For more than a prompt's promise, plain software in this repository enforces the checks that can be made without judgement.
 
 ```mermaid
 flowchart LR
@@ -59,6 +100,11 @@ If your client ignores `cwd`, set `"env": {"PYTHONPATH": "/path/to/analyst-in-a-
 | `list_alerts`, `start_case` | read alerts (`--alerts` or `--poll-cmd`); open one, with answer fields removed and the clock fixed |
 | `query_siem`, `record_evidence` | search through the box, or hand over rows from your own search; rows after the clock are dropped |
 | `get_dossier`, `evaluate_gates`, `submit_verdict` | read the evidence, test a decision, make it final |
+| `soc_discover`, `audit_permissions` | find the stack, audit tools and scopes, return the unlock menu |
+| `get_world_model`, `update_world_model` | read or correct what is known about the environment, with its Markdown documents |
+| `correlate_incidents`, `plan_hunts`, `record_hunt` | group alerts into incidents; plan hunts and record what they found |
+| `assess_purple_finding`, `purple_summary` | score pentest findings and list the open gaps |
+| `draft_detection`, `draft_response_plan` | record a read-only rule draft; draft containment that a person must approve |
 | `auto_triage` | the box's own model does the whole case (needs `--adapter`, `--model` and a contract) |
 
 **HTTP and OpenAPI.** The same operations as REST routes:
@@ -68,7 +114,9 @@ python3 -m harness serve
 curl -s http://127.0.0.1:8787/openapi.json
 ```
 
-ChatGPT Actions, Copilot and similar tools import `/openapi.json`. They call from the internet, so put the server behind your own HTTPS proxy and start it with `--token-env BOX_TOKEN --public-url https://box.example.com`. Without a token it accepts only this machine. `GET /` returns `SKILL.md`, so the server's own address works as the link to paste.
+Prompts (`soc-onboard`, `proactive-hunt`, `purple-team-loop`, `triage-alert`, `bootstrap-siem`) and resources (`analyst://world-model`, `analyst://coverage-map`, `analyst://purple-team`) come with the MCP server.
+
+Amazon Quick, ChatGPT Actions, Copilot and similar tools import `/openapi.json` (OpenAPI 3.1, 28 operations). They call from the internet, so put the server behind your own HTTPS proxy and start it with `--token-env BOX_TOKEN --public-url https://box.example.com`. Without a token it accepts only this machine. `GET /` returns `SKILL.md`, so the server's own address works as the link to paste.
 
 **Gate.** One decision in, one ruling out, with no model and no SIEM access. It exits 0 only when the close stands:
 
@@ -89,7 +137,7 @@ python3 -m harness watch --poll-cmd './poll_alerts.sh' --adapter 'cmd:./query_si
 
 `cmd:` runs your own command for each search (JSON on stdin, rows on stdout), `probe` checks it and drafts the contract, and `triage` prints one Decision JSON per live alert (`auto_close`, `escalate_tp` or `escalate_human`; every failure is `escalate_human`). `watch` is `triage` in a loop: it polls for new alerts, triages each one once, and audits a sample of the closes six hours later, with plain files in `--state-dir` as its only memory. Details: [`docs/architecture.md`](docs/architecture.md#5-the-translation-layer). Measure with `replay --engine staged --verify gated` on your own resolved alerts before you act on a live `auto_close`.
 
-**What it is not.** No database, no UI, no dependencies outside the Python standard library, and nothing in the core code names a vendor, a customer's field or an attack technique. It never closes a ticket or contains a host: it returns decisions, and only your own `--on-decision` command can act on them.
+**What it is not.** No database, no UI, no dependencies outside the Python standard library, and the gates, prompts and triage engine name no vendor, customer field or attack technique. Only the platform catalog in `harness/world.py` and the hunt list in `harness/soc.py` do. It never closes a ticket or contains a host: it returns decisions and drafts, and only your own `--on-decision` command can act on them.
 
 ## Shadow-test it on your own alerts
 
@@ -285,12 +333,13 @@ Breakdowns by `module`, `source`, `rule_id`, `severity` and truth `variant`. Thr
 - **The eight close gates, replayed on recorded closes (2026-12, no new model calls):** over 52 recorded `qwen4` runs on synthetic and `soclab` data, the gates refused 25 of 70 closed attacks (session 15, weak ticket 6, injection 5, look-alike 1; some hit two) and wrongly refused 51 of 3,040 correct closes (1.7%). The runs repeat many of the same alerts, so read these as rough rates, not as independent samples. Most wrong refusals came from injected text (41), and those inspected came from another incident's rows that a broad search had picked up. The other 45 attacks got past the gates: they are a floor, not a detector. No live run with `--verify gated` and a real model has been measured yet.
 - **Earlier gated stacks:** the history of an older, different set of gates (paired suites, gate ablations, the 1,000-alert stress test) is kept in the same report.
 - **Not yet measured on live production telemetry:** All benchmarks so far are on synthetic 5-module corpora and `soclab` identity/M365 suites. Real false-veto and miss rates must be measured against your own historical detections using `AGENTS.md`.
+- **The SOC missions:** covered by unit tests on hand-written data. No live stack, pentest platform or real purple-team exercise has been run through them. The permission audit reads names, descriptions and scopes, so it can miss a dangerous tool with a harmless name. Purple-team matching is by entity and time, so a person still checks that the rows show the attack step. Platform permission names were taken from public documentation where it could be found and can change: check them before you grant anything.
 - **Backends & templates:** The Anthropic, Bedrock and Gemini providers are tested against mock servers / fake `boto3`, and the `cli` provider against stand-in commands, not live endpoints. The SIEM adapters in `adapters/template_siem.py` are starting points: their requests are tested against stand-in replies, never a live SIEM. The MCP and HTTP servers are tested over real pipes and loopback sockets, not yet inside each named AI product.
 
 ## Layout
 
 ```text
-SKILL.md                           the whole analyst in one file, for any AI agent
+SKILL.md                           the whole SOC operator in one file, for any AI agent
 AGENTS.md                          runbook for a work agent
 assets/alert-lifecycle.svg         animated alert lifecycle diagram (README.md)
 assets/harness-internals.svg       animated 3-layer harness internals diagram (README.md)
@@ -303,7 +352,7 @@ prompts/delayed-audit.md           layer 4 delayed deep re-audit prompt (audit c
 config/policy.yaml                 optional org guardrails (copy to policy.local.yaml)
 config/models.json                 model profiles (secrets by env var or file path only)
 harness/                           runner, staged engine, watch loop, audit, adapter base + JSONL replay, integrity, gates, skeptic, policy, models, scorer, CLI,
-                                   box session with its MCP and HTTP servers
+                                   world model, SOC missions and purple-team loop, box session with its MCP and HTTP servers
 adapters/template_siem.py          LogScale / Splunk / Sentinel / Elastic starting points (--adapter splunk, ...)
 benchmarks/                        5-module generator, soclab importer, and BENCHMARK_REPORT.md
 examples/sample_historical/        6-alert, 3-module sample with its contract and an example policy
