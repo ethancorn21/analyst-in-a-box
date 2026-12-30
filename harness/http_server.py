@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 
 from . import __version__
-from .box_session import ALERT, OPERATIONS, PROPOSAL, UNTRUSTED, BoxError, gate_payload
+from .box_session import ALERT, OPERATIONS, OWN_TOOLS, PROPOSAL, UNTRUSTED, BoxError, gate_payload
 
 MAX_BODY_BYTES = 32 * 1024 * 1024
 SOCKET_TIMEOUT = 60
@@ -90,6 +90,7 @@ ROUTES = (
         ("GET", "/v1/soc/purple/summary", "getPurpleSummary", "purple_summary"), ("POST", "/v1/soc/detections", "draftDetection", "draft_detection"),
         ("POST", "/v1/soc/response-plans", "draftResponsePlan", "draft_response_plan"))),
 )
+OWN_TOOLS.update((route.name, route.summary) for route in ROUTES)
 ERROR_SCHEMA = {"type": "object", "properties": {"error": {"type": "string"}}, "required": ["error"]}
 
 

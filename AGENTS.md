@@ -69,7 +69,7 @@ flowchart LR
 - **Pass full tool definitions** (name, description, annotations) to `soc_discover`. The box cannot see your other tools. Send environment variable **names** only; the box drops anything after `=`.
 - **Connected means a tool is attached for it**, or the operator said so. A variable or a signal only shows that a platform exists.
 - **Only record what the operator confirmed** with `update_world_model`. The box stores the autonomy tier but does not act on it: the gates and the approval step apply at every tier. The gates read own domains from the adapter contract, so set them there too.
-- **Purple-team findings must come from an authorized test that has finished.** Pass every search, failed ones included. With no working search the status is `NOT_ASSESSED`, which counts in no rate: a failed search proves nothing.
+- **Purple-team findings must come from an authorized test that has finished.** Pass every search, failed ones included. With no working search the status is `NOT_ASSESSED`, which is left out of the rates it cannot answer: a failed search proves nothing. The same happens when a row or alert holds the entity in another spelling (`CORP\jsmith` for `jsmith`): add that spelling and assess again.
 - **Nothing here acts.** Rules stay drafts, and every response plan has `approval_required: true`.
 - With `--state-dir`, the box keeps `world-model.json`, `hunts.jsonl`, `detections.jsonl`, `response_plans.jsonl` and `purple.jsonl`, and writes `world-model.md`, `coverage-map.md`, `known-good.md` and `purple-team.md` for other agents to read. They describe your weak spots: keep them private.
 

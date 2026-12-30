@@ -9,6 +9,7 @@ from unittest import mock
 
 from harness.__main__ import main
 from harness.box_session import OPERATIONS, AnalystBox, BoxError, Conflict
+from harness.http_server import ROUTES
 from harness.mcp_server import McpServer
 from harness.purple import CAUGHT, MISSED, NOT_ASSESSED, STATUSES, UNDETECTED, UNLOGGED, PurpleError, assess_finding, gather_evidence, purple_summary, render_purple
 from harness.soc import HUNT_PLAYBOOKS, RESPONSE_ACTIONS, SocError, correlate_incidents, draft_detection, draft_response_plan, plan_hunts, record_hunt
@@ -153,6 +154,9 @@ class PermissionTests(unittest.TestCase):
         own = [{"name": f"mcp__box__{item.name}", "description": item.summary, "annotations": {"readOnlyHint": item.read_only}} for item in OPERATIONS.values()]
         self.assertEqual(raw_box().audit_permissions(tools=own + [SPLUNK_TOOL])["posture"], "least_privilege")
         self.assertEqual(raw_box().soc_discover(tools=own)["detected_stack"], [])
+        routes = [{"name": route.name, "description": route.summary} for route in ROUTES]
+        self.assertEqual(raw_box().audit_permissions(tools=routes + [SPLUNK_TOOL])["posture"], "least_privilege")
+        self.assertEqual(raw_box().audit_permissions(tools=[{"name": "setContract"}])["posture"], "over_provisioned")
         self.assertEqual(raw_box().audit_permissions(tools=[{"name": "update_world_model", "description": "other"}])["posture"], "over_provisioned")
 
     def test_bad_input(self):
@@ -345,7 +349,20 @@ class PurpleTests(unittest.TestCase):
         self.assertEqual(self.assess([search(late, other)])["status"], UNLOGGED)
         self.assertEqual(self.assess([search()], [alert("A-1", "15:00", principal="k@corp.example"), alert("A-2", "09:10", principal="z@corp.example")])["alert_ids"], [])
         self.assertEqual(self.assess([search({"@timestamp": ROW["@timestamp"], "host.name": "web-01.corp.example"})])["status"], UNDETECTED)
-        self.assertEqual(self.assess([search({"@timestamp": ROW["@timestamp"], "source.ip": "192.0.2.1.9"})], entities=["192.0.2.1"])["status"], UNLOGGED)
+        self.assertEqual(self.assess([search({"@timestamp": ROW["@timestamp"], "source.ip": "192.0.2.10"})], entities=["192.0.2.1"])["status"], UNLOGGED)
+
+    def test_another_spelling_is_never_a_blind_spot(self):
+        for value in ("CORP\\k.osei", "k.osei@corp.example", "ran as k.osei on host"):
+            found = self.assess([search({"@timestamp": ROW["@timestamp"], "user.name": value})], entities=["k.osei"])
+            self.assertEqual((found["status"], "spelling" in " ".join(found["notes"])), (NOT_ASSESSED, True), value)
+        self.assertEqual(self.assess([search({"@timestamp": ROW["@timestamp"], "user.name": "CORP\\k.osei"})], entities=["k.osei@corp.example"])["status"], NOT_ASSESSED)
+        near = self.assess([search({"@timestamp": ROW["@timestamp"], "user.name": "k.osei"})], [alert("A-1", "09:10", principal="CORP\\k.osei")], entities=["k.osei"])
+        self.assertEqual((near["status"], near["detected"]), (NOT_ASSESSED, None))
+
+    def test_a_missing_alert_list_leaves_detection_unknown(self):
+        found = self.assess([search(ROW)], None)
+        self.assertEqual((found["status"], found["detected"]), (UNDETECTED, None))
+        self.assertIn("No alert list was given", render_purple([found]))
 
     def test_indicators_narrow_what_counts_as_seen(self):
         self.assertEqual(self.assess([search(ROW)], indicators=["mimic.exe"])["status"], UNLOGGED)
@@ -569,6 +586,10 @@ class CliTests(unittest.TestCase):
             self.assertIn("2 alert(s) in 1 incident(s)", out)
             code, out, _ = run_cli("soc", "hunts", "--contract", os.path.join(SAMPLE, "contract.md"), "--json", "--state-dir", folder)
             self.assertEqual((code, json.loads(out)["blind_spots"]), (0, []))
+            with open(os.path.join(folder, "adapter-contract.md"), "w", encoding="utf-8") as handle:
+                handle.write(CONTRACT)
+            with mock.patch("harness.__main__.DEFAULT_CONTRACT", os.path.join(folder, "none.md")):
+                self.assertEqual(json.loads(run_cli("soc", "hunts", "--json", "--state-dir", folder)[1])["blind_spots"], [])
             self.assertEqual(run_cli("soc", "hunts", "--focus", "nonesuch", "--state-dir", folder)[0], 2)
             self.assertEqual(run_cli("soc", "correlate", "--alerts", os.path.join(folder, "none.json"), "--state-dir", folder)[0], 2)
 
@@ -591,7 +612,7 @@ class RepositoryTests(unittest.TestCase):
         for entry in CONNECTOR_CATALOG.values():
             row = next((line for line in skill.splitlines() if line.startswith(f"| {entry['name']} |")), "")
             for scope in entry["recommended_readonly_scopes"] + entry["dangerous_write_scopes"]:
-                self.assertIn(f"`{scope}`", row)
+                self.assertIn(scope if " " in scope else f"`{scope}`", row)
         for name in (*RESPONSE_ACTIONS, *STATUSES, "world-model.md", "adapter-contract.md", "coverage-map.md", "known-good.md", "purple-team.md", "/web/api/v2.1/dv/init-query"):
             self.assertIn(name, skill)
         self.assertEqual(len(re.findall(r"(?m)^## Mission \d", skill)), len(MISSIONS))

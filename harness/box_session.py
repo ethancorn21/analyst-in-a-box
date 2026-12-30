@@ -693,6 +693,9 @@ OPERATIONS = {operation.name: operation for operation in (
 )}
 
 
+OWN_TOOLS = {name: operation.summary for name, operation in OPERATIONS.items()}
+
+
 def others_tools(tools):
     if not isinstance(tools, list):
         return tools
@@ -700,8 +703,7 @@ def others_tools(tools):
 
 
 def is_own_tool(name, description):
-    operation = OPERATIONS.get(name.rpartition("__")[2])
-    return operation is not None and operation.summary == description
+    return bool(description) and OWN_TOOLS.get(name.rpartition("__")[2]) == description
 
 
 def operations_for(box):

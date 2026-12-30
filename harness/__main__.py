@@ -42,7 +42,7 @@ DEFAULT_MODELS = first_existing("config/models.local.json", "config/models.json"
 DEFAULT_CONTRACT = os.path.join(ROOT, "config", "adapter_contract.md")
 CONTRACT_TEMPLATE = os.path.join(ROOT, "templates", "adapter-contract.template.md")
 HOOK_TIMEOUT = 60
-SOC_DIR = ".soc-box"
+SOC_DIR, SOC_CONTRACT = ".soc-box", "adapter-contract.md"
 QUEUE_DELAY = timedelta(hours=6)
 
 
@@ -719,11 +719,11 @@ def cmd_check_gates(args):
     return breach_code(args, after)
 
 
-def box_contract(path):
+def box_contract(path, state_dir=None):
     if path:
         require_contract(path)
-    elif os.path.exists(DEFAULT_CONTRACT):
-        path = DEFAULT_CONTRACT
+    else:
+        path = next((known for known in (DEFAULT_CONTRACT, os.path.join(state_dir or SOC_DIR, SOC_CONTRACT)) if os.path.exists(known)), None)
     return path, read_optional(path) or ""
 
 
@@ -739,7 +739,7 @@ def cmd_gate(args):
 
 def run_box(args, serve):
     make_adapters_importable()
-    path, contract = box_contract(args.contract)
+    path, contract = box_contract(args.contract, args.state_dir)
     args.verify = args.verify or "gated"
     if args.min_confidence is None and (args.verify == "gated" or args.gates):
         args.min_confidence = MIN_CONFIDENCE
@@ -850,7 +850,7 @@ def cmd_soc_correlate(args):
 
 
 def cmd_soc_hunts(args):
-    with soc_box(existing_state(args), box_contract(args.contract)[1]) as box:
+    with soc_box(existing_state(args), box_contract(args.contract, args.state_dir)[1]) as box:
         found = box.plan_hunts(args.focus)
     lines = [f"Query language: {found['dialect']}"]
     for hunt in found["hunts"]:
@@ -865,7 +865,7 @@ def cmd_soc_purple(args):
     alerts = read_items(args.alerts, "alerts") if args.alerts else None
     decisions = read_items(args.decisions, "decisions") if args.decisions else None
     adapter = load_adapter(args.adapter, options_from(args.adapter_opt)) if args.adapter else None
-    with soc_box(args.state_dir or SOC_DIR, box_contract(args.contract)[1], adapter) as box:
+    with soc_box(args.state_dir or SOC_DIR, box_contract(args.contract, args.state_dir)[1], adapter) as box:
         assessed = [box.assess_purple_finding(finding, finding.get("evidence_queries"), alerts, decisions) for finding in findings]
         summary = box.purple_summary()
         folder = box.world.state_dir
@@ -1155,7 +1155,7 @@ def build_parser():
     p = sub.add_parser("gate", help="test one proposed decision against the close gates: JSON in, JSON out, no model and no SIEM access")
     p.add_argument("input", nargs="?", default="-", help='file with {"alert": {...}, "queries": [{"query": "...", "rows": [...]}], '
                                                          '"proposal": {"verdict": "...", "confidence": 0.9, "reason": "... [Q1]"}}; default: stdin')
-    p.add_argument("--contract", help="default config/adapter_contract.md when it exists; a contract inside the input wins")
+    p.add_argument("--contract", help="default config/adapter_contract.md, then .soc-box/adapter-contract.md, when one exists; a contract inside the input wins")
     p.add_argument("--policy", help="org guardrails YAML, applied after the gates")
     gate_settings(p, f"{MIN_CONFIDENCE:.2f}")
     p.add_argument("--min-successful-queries", type=int, help="successful queries a close needs (default 1)")
@@ -1165,7 +1165,7 @@ def build_parser():
     def box_server(p):
         p.add_argument("--adapter", help=f"optional SIEM connection for query_siem; without it, agents search with their own tools. {ADAPTER_HELP}")
         p.add_argument("--adapter-opt", action="append", help="key=value passed to the adapter constructor (repeatable)")
-        p.add_argument("--contract", help="default config/adapter_contract.md when it exists; agents can also set one")
+        p.add_argument("--contract", help="default config/adapter_contract.md, then .soc-box/adapter-contract.md, when one exists; agents can also set one")
         source = p.add_mutually_exclusive_group()
         source.add_argument("--alerts", help="a JSONL file of alerts for list_alerts, read again on each call")
         source.add_argument("--poll-cmd", help="shell command that prints open alerts for list_alerts")
@@ -1212,7 +1212,7 @@ def build_parser():
     p.add_argument("--window", default="4h", help="longest gap between two linked alerts (default 4h)")
 
     p = soc_action("hunts", cmd_soc_hunts, "plan threat hunts with this environment's field names", reads)
-    p.add_argument("--contract", help="default config/adapter_contract.md when it exists")
+    p.add_argument("--contract", help="default config/adapter_contract.md, then .soc-box/adapter-contract.md, when one exists")
     p.add_argument("--focus", nargs="*", help="hunt ids or words from their titles")
 
     p = soc_action("purple", cmd_soc_purple, "check authorized pentest findings against logs, alerts and triage", writes)
@@ -1221,7 +1221,7 @@ def build_parser():
     p.add_argument("--decisions", help="Decision JSON lines from triage, such as decisions.jsonl")
     p.add_argument("--adapter", help=f"search the SIEM for each finding. {ADAPTER_HELP}")
     p.add_argument("--adapter-opt", action="append", help="key=value passed to the adapter constructor (repeatable)")
-    p.add_argument("--contract", help="default config/adapter_contract.md when it exists")
+    p.add_argument("--contract", help="default config/adapter_contract.md, then .soc-box/adapter-contract.md, when one exists")
 
     p = sub.add_parser("watch", help="poll for new alerts around the clock, triage each once, and run due delayed audits")
     source = p.add_mutually_exclusive_group(required=True)

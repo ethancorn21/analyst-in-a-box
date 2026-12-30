@@ -4,7 +4,7 @@ from datetime import timedelta
 from .adapter import AdapterError
 from .clock import TimeSpecError, iso, parse_time
 from .dossier import one_line
-from .gates import is_real, lowered, moment_of, scalars, time_fields
+from .gates import is_real, lowered, moment_of, scalars, spellings, time_fields
 from .integrity import succeeded
 from .policy import leaf_values
 from .query import flatten
@@ -57,6 +57,8 @@ class Finding:
         self.start, self.end = finding_window(given)
         self.entities = finding_entities(given)
         self.indicators = [value.lower() for value in scalars(given.get("indicators") or []) if len(value) >= 3]
+        names = "|".join(re.escape(name) for name in sorted(spellings(self.entities)) if len(name) >= 3)
+        self.spelled = re.compile(rf"(?<![a-z0-9])(?:{names or '(?!)'})(?![a-z0-9])")
         self.identity, self.source = one_line(given["finding_id"], SHOWN), one_line(given.get("source") or "manual_pentest", SHOWN)
         self.title, self.technique = one_line(given.get("title") or given["finding_id"], SHOWN), one_line(given.get("technique") or "", 40)
 
@@ -75,6 +77,9 @@ class Finding:
     def touches(self, content):
         return any(self.names_entity(value) for value in leaf_values(content) if not isinstance(value, bool))
 
+    def resembles(self, content):
+        return not self.touches(content) and any(self.spelled.search(lowered(value)) for value in leaf_values(content) if not isinstance(value, bool))
+
     def shows_indicator(self, row):
         return not self.indicators or any(indicator in lowered(value) for value in leaf_values(row) for indicator in self.indicators)
 
@@ -85,24 +90,27 @@ class Telemetry:
         self.queries = [query for query in queries or [] if isinstance(query, dict)]
         self.ran = [query for query in self.queries if succeeded(query)]
         self.truncated = any(query.get("truncated") for query in self.ran)
-        self.rows, self.untimed = [], 0
+        self.rows, self.untimed, self.resembling = [], 0, 0
         fields = time_fields(contract)
         for query in self.ran:
             for row in query.get("rows") or []:
                 flat = flatten(row) if isinstance(row, dict) else {"value": row}
-                if not finding.touches(flat) or not finding.shows_indicator(flat):
-                    continue
                 moment = moment_of(flat, fields)
-                if moment is None:
+                in_window = moment is not None and finding.start - CLOCK_SLACK <= moment <= finding.end + CLOCK_SLACK
+                if not finding.shows_indicator(flat):
+                    continue
+                if not finding.touches(flat):
+                    self.resembling += (moment is None or in_window) and finding.resembles(flat)
+                elif moment is None:
                     self.untimed += 1
-                elif finding.start - CLOCK_SLACK <= moment <= finding.end + CLOCK_SLACK:
+                elif in_window:
                     self.rows.append(flat)
 
     @property
     def visible(self):
         if self.rows:
             return True
-        return False if self.ran and not self.truncated and not self.untimed else None
+        return False if self.ran and not self.truncated and not self.untimed and not self.resembling else None
 
     def event_names(self):
         return list(dict.fromkeys(one_line(value, 80) for row in self.rows for name, value in row.items() if EVENT_NAMES.search(name) and value not in (None, "")))[:8]
@@ -117,16 +125,22 @@ class Telemetry:
             notes.append("A result was cut off, so matching rows may be hidden: narrow the search.")
         if self.untimed and not self.rows:
             notes.append(f"{self.untimed} matching row(s) have no readable time: fetch raw records, not counts.")
+        if self.resembling and not self.rows:
+            notes.append(f"{self.resembling} row(s) hold an entity inside a longer value or in another spelling. Read them, add that exact spelling to the finding's entities and assess again.")
         return notes
 
 def matching_alerts(finding, alerts):
-    found = []
+    found, resembling = [], []
     for alert in alerts or []:
         clean = strip_leaks(alert)[0] if isinstance(alert, dict) else {}
         moment = time_of(clean)
-        if moment is not None and finding.start - CLOCK_SLACK <= moment <= finding.end + ALERT_LAG and finding.touches(clean.get("entities") or {}):
-            found.append(clean)
-    return found
+        if moment is not None and finding.start - CLOCK_SLACK <= moment <= finding.end + ALERT_LAG:
+            entities = clean.get("entities") or {}
+            if finding.touches(entities):
+                found.append(clean)
+            elif finding.resembles(entities):
+                resembling.append(one_line(clean.get("alert_id") or "without an id", 80))
+    return found, resembling
 
 
 def decisions_by_alert(decisions):
@@ -203,13 +217,16 @@ def regression_case(finding, triage):
 
 def assess_finding(finding, evidence_queries=None, alerts=None, decisions=None, contract=""):
     finding = Finding(finding)
-    telemetry, triage = Telemetry(finding, evidence_queries, contract or ""), Triage(matching_alerts(finding, alerts), decisions)
-    detected = True if triage.alerts else None if alerts is None and telemetry.visible is None else False
+    matching, resembling = matching_alerts(finding, alerts)
+    telemetry, triage = Telemetry(finding, evidence_queries, contract or ""), Triage(matching, decisions)
+    detected = True if triage.alerts else None if alerts is None or resembling else False
     visible = True if triage.alerts else telemetry.visible
-    status = status_of(telemetry.visible, detected, triage.caught)
+    status = NOT_ASSESSED if resembling and not triage.alerts else status_of(telemetry.visible, detected, triage.caught)
     notes = telemetry.notes()
     if alerts is None and status in (UNDETECTED, UNLOGGED):
         notes.append("No alert list was given, so this assumes that nothing fired: check the alert queue.")
+    if resembling and not triage.alerts:
+        notes.append(f"Alert(s) {', '.join(resembling)} name an entity in another spelling. Add that spelling to the finding's entities and assess again.")
     if triage.alerts:
         notes.append("The alert matches by entity and time. Check that it is about this attack step.")
     if triage.escalated and triage.closed:
@@ -266,4 +283,6 @@ def render_purple(assessments):
         work = item["detection_task"] or item["hardening_task"] or item["logging_task"]
         step = work["title"] if work else item["next_searches"][0] if item["next_searches"] else "none"
         lines.append(f"| {' | '.join(map(table_cell, (item['finding_id'] + ': ' + item['title'], item['source'], item['technique'] or 'not stated', item['status'], step)))} |")
+    caveats = [f"- {table_cell(item['finding_id'])}: {note}" for item in assessments for note in map(table_cell, item["notes"])]
+    lines += ["", "## Check before you trust a status", "", *caveats] if caveats else []
     return "\n".join(lines) + "\n"
