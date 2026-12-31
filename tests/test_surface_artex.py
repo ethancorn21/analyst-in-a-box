@@ -567,6 +567,98 @@ class WiringTests(unittest.TestCase):
             code, out, _ = run_cli("soc", "purple", "--artex-url", url, "--opt-in-purple", "--adapter", f"jsonl:{rows}", "--json", *shared)
             self.assertEqual((code, statuses(json.loads(out))), (0, WANTED))
 
+    def test_live_artex_wire_shapes_and_task_asset_fallback(self):
+        wire_assets = {
+            "assets": [
+                {"id": 10, "type": "ip", "ip": "198.51.100.10", "c_segment": "198.51.100.0/24", "task_source": "agent"},
+                {"id": 11, "type": "service", "ip": "198.51.100.10", "domain": "198.51.100.10", "port": 80, "url": "http://198.51.100.10", "service_type": "http", "service_name": "HTTP", "status_code": 200},
+                {"id": 12, "type": "service", "ip": "198.51.100.10", "domain": "198.51.100.10", "port": 443, "url": "https://198.51.100.10", "service_type": "http", "service_name": "HTTPS", "status_code": 404},
+                {"id": 13, "type": "endpoint", "ip": "198.51.100.10", "port": 443, "url": "https://198.51.100.10", "method": "GET"},
+                {"id": 14, "type": "root_domain", "root_domain": "lab.example"},
+                {"id": 15, "type": "subdomain", "subdomain": "api.lab.example", "root_domain": "lab.example"},
+                {"id": 16, "type": "ip", "ip": "203.0.113.20", "domain": "api.lab.example"},
+            ],
+            "count": 7,
+            "total": 7,
+        }
+        wire_findings = [
+            {
+                "id": "5",
+                "finding_id": "5",
+                "task_id": "4",
+                "name": "Cleartext dashboard on 198.51.100.10:80",
+                "severity": "medium",
+                "vulnclass": "misconfig",
+                "ts": "2026-11-05T14:00:00Z",
+                "assets": [
+                    {"id": "10", "type": "ip", "label": "198.51.100.10"},
+                    {"id": "11", "type": "service", "label": "http://198.51.100.10"},
+                    {"id": "12", "type": "service", "label": "https://198.51.100.10"},
+                ],
+                "summary": "Unencrypted dashboard response",
+            }
+        ]
+        mapped = normalize_artex_assets(wire_assets)
+        self.assertEqual((len(mapped["nodes"]), len(mapped["skipped"])), (7, 0))
+        graph = SurfaceGraph().ingest_assets(mapped["nodes"], mapped["edges"], source="artex")
+        self.assertLessEqual({"asset:198.51.100.10", "app:198.51.100.10:80", "app:198.51.100.10:443", "url:198.51.100.10"}, set(graph.nodes))
+        self.assertLessEqual({
+            ("asset:198.51.100.10", "app:198.51.100.10:80", "hosts"),
+            ("asset:198.51.100.10", "app:198.51.100.10:443", "hosts"),
+            ("asset:198.51.100.10", "url:198.51.100.10", "exposes"),
+            ("asset:lab.example", "asset:api.lab.example", "exposes"),
+            ("asset:api.lab.example", "asset:203.0.113.20", "resolves_to"),
+        }, set(graph.edges))
+        norm = normalize_artex_findings(wire_findings, wire_assets)
+        self.assertEqual((norm[0]["finding_id"], norm[0]["technique"], norm[0]["time_start"], norm[0]["time_basis"], norm[0]["entities"]["asset"]),
+                         ("5", "misconfig", "2026-11-05T14:00:00Z", "recorded", ["198.51.100.10"]))
+        loop = run_opt_in_purple_loop(wire_findings, evidence_by_finding={"5": [{"query": "ip=198.51.100.10", "rows": []}]}, opt_in=True)
+        self.assertEqual((statuses(loop), len(loop["skipped"]), loop["recommended_heals"][0]["kind"]), ({"5": purple.UNLOGGED}, 0, "telemetry_enable"))
+        self.assertTrue(any("recorded" in text for text in loop["assessments"][0]["notes"]))
+
+        class TaskScopedHandler(BaseHTTPRequestHandler):
+            def log_message(self, *values):
+                return None
+
+            def do_GET(self):
+                self.server.seen.append(self.path)
+                if self.path == "/api/exploration/findings" or self.path == "/api/exploration/findings?task_id=4":
+                    payload = wire_findings
+                elif self.path == "/api/assets":
+                    payload = {"assets": [], "count": 0, "total": 0}
+                elif self.path == "/api/assets?task_id=4":
+                    payload = wire_assets
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                body = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), TaskScopedHandler)
+        server.seen = []
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            with mock.patch.dict(os.environ, {"ARTEX_TOKEN": "tok", "ARTEX_URL": url}, clear=False):
+                found = AnalystBox().import_artex_purple(artex_url=url, opt_in=True)
+                self.assertEqual((len(found["assessments"]), len(found["skipped"]), found["surface"]["nodes_total"]), (1, 0, 7))
+                self.assertIn("/api/assets?task_id=4", server.seen)
+                with tempfile.TemporaryDirectory() as folder:
+                    code, out, _ = run_cli("soc", "purple", "--artex-url", url, "--task-id", "4", "--opt-in-purple", "--json", "--state-dir", folder)
+                    self.assertEqual(code, 0)
+                    parsed = json.loads(out)
+                    self.assertEqual((len(parsed["assessments"]), parsed["surface"]["nodes_total"]), (1, 7))
+                    self.assertIn("/api/exploration/findings?task_id=4", server.seen)
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_page_budgets_and_names(self):
         skill, connectors = read(ROOT, "SKILL.md"), read(ROOT, "docs", "references", "connectors.md")
         self.assertLessEqual(max(len(page.encode("utf-8")) for page in (skill, connectors, read(ROOT, "docs", "references", "examples.md"))), 20_000)

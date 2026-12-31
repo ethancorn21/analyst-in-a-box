@@ -494,7 +494,7 @@ class AnalystBox:
             if artex_url is not None:
                 client = artex_bridge.ArtexClient(artex_url, token_env)
                 findings = client.fetch_findings(task_id) if findings is None else findings
-                assets = client.fetch_assets() if assets is None else assets
+                assets = artex_bridge.fetch_assets_for_findings(client, findings, task_id=task_id) if assets is None else assets
             if findings is None:
                 raise BoxError("pass findings (an ARTEX export) or artex_url")
             evidence = artex_bridge.collect_evidence(artex_bridge.normalize_artex_findings(findings, assets), self.adapter, evidence_by_finding)

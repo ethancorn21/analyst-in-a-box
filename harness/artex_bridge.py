@@ -15,7 +15,7 @@ from .surface import SCHEME, VERB, SurfaceError, SurfaceGraph, as_address, canon
 from .world import ENV_NAME
 
 SOURCE, TOKEN_ENV, URL_ENV = "artex", "ARTEX_TOKEN", "ARTEX_URL"
-MAX_SEARCHED = 200
+MAX_SEARCHED, MAX_TASK_ASSET_FETCHES = 200, 10
 ASSETS_PATH, FINDINGS_PATH = "/api/assets", "/api/exploration/findings"
 MAX_ANSWER_BYTES = 32 * 1024 * 1024
 FINDING_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,199}")
@@ -24,9 +24,11 @@ WEAKNESS_ID = re.compile(r"(?i)\bCWE-?(\d+)\b")
 INSIDE_NAMES = (".internal", ".local", ".lan", ".localdomain", ".home.arpa", ".intranet")
 INSIDE_NETWORKS = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "fc00::/7", "fe80::/10", "::1/128")))
 ENTRY_KINDS = ("root_domain", "subdomain", "service", "app", "endpoint")
-PLACE_FIELDS = ("asset", "target", "host", "hostname", "url", "endpoint", "domain", "ip")
+PLACE_FIELDS = ("asset", "assets", "target", "host", "hostname", "url", "endpoint", "domain", "ip")
 ACTOR_FIELDS = ("user", "username", "account", "principal")
-START_FIELDS, RECORDED_FIELDS, END_FIELDS = ("time_start", "started_at", "start_time"), ("created_at", "timestamp", "discovered_at", "found_at"), ("time_end", "finished_at", "ended_at", "end_time")
+START_FIELDS, RECORDED_FIELDS, END_FIELDS = ("time_start", "started_at", "start_time"), ("created_at", "timestamp", "discovered_at", "found_at", "ts"), ("time_end", "finished_at", "ended_at", "end_time")
+ASSET_METADATA_FIELDS = ("status", "status_code", "port", "protocol", "method", "service_name", "service_type", "c_segment", "company_id", "task_source")
+DEFAULT_PORTS = {"http": "80", "https": "443"}
 MORE_PAGES = ("next", "next_page", "next_cursor", "has_more")
 OPT_IN_LOOP = ("The ARTEX purple loop is off until the operator opts in: pass opt_in=True. Opting in imports ARTEX assets and findings into the asset graph, searches the connected SIEM read-only for every "
                "finding, scores each as caught, not detected, missed or not logged, and drafts heals that still need plan_heal. It never starts a scan or a retest.")
@@ -73,6 +75,48 @@ def marked_internal(asset):
     return asset.get("internal") is True or asset.get("exposed") is False or str(asset.get("scope") or asset.get("exposure") or "").strip().lower() in ("internal", "private")
 
 
+def with_service_port(value, port=None):
+    text = str(value).strip()
+    if SCHEME.match(text):
+        parsed = urlsplit(text)
+        host = parsed.hostname or ""
+        if not host or parsed.port is not None:
+            return text
+        chosen = port or (DEFAULT_PORTS.get(parsed.scheme.lower()) if as_address(host) else None)
+        if not chosen:
+            return text
+        host_part = f"[{host}]" if ":" in host else host
+        return f"{parsed.scheme}://{host_part}:{chosen}{parsed.path}"
+    if port and as_address(text):
+        return f"[{text}]:{port}" if ":" in text else f"{text}:{port}"
+    return text
+
+
+def asset_value(item, stated):
+    value = given(item, "value", "name", "label")
+    kind_hint = (stated or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if value is None:
+        by_kind = {
+            "ip": ("ip", "address"),
+            "ip_address": ("ip", "address"),
+            "endpoint": ("url", "endpoint", "path"),
+            "url": ("url", "endpoint", "path"),
+            "api": ("url", "endpoint", "path"),
+            "service": ("url", "service_url", "host", "domain", "ip"),
+            "root_domain": ("root_domain", "domain"),
+            "domain": ("root_domain", "domain"),
+            "subdomain": ("subdomain", "domain"),
+            "host": ("hostname", "host", "ip"),
+            "server": ("hostname", "host", "ip"),
+            "vm": ("hostname", "host", "ip"),
+        }
+        fields = (*by_kind.get(kind_hint, ()), "url", "endpoint", "subdomain", "domain", "root_domain", "hostname", "host", "ip")
+        value = given(item, *fields)
+    if value is not None and kind_hint == "service":
+        value = with_service_port(value, given(item, "port"))
+    return value
+
+
 def normalize_artex_assets(raw):
     items = items_of(raw, "assets")
     by_id = {given(item, "id"): item for item in items if given(item, "id")}
@@ -80,25 +124,57 @@ def normalize_artex_assets(raw):
     def internal(item):
         visited = []
         while item is not None and not any(item is seen for seen in visited):
-            if marked_internal(item) or is_inside(given(item, "value", "name") or ""):
+            place = asset_value(item, given(item, "type", "kind")) or ""
+            if marked_internal(item) or is_inside(place):
                 return True
             visited.append(item)
             item = by_id.get(given(item, "parent_id"))
         return False
-    nodes, skipped = [], []
+    nodes, raw_by_node, skipped = [], {}, []
     for item in items:
-        value, stated = given(item, "value", "name"), given(item, "type", "kind")
+        stated = given(item, "type", "kind")
+        value = asset_value(item, stated)
         kind = asset_kind(value, stated)
         if kind is None:
             skipped.append({"id": given(item, "id"), "type": one_line(stated or "not stated", 60), "reason": "it has no value" if value is None else "this type does not fit the asset graph"})
             continue
         extra = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
         node = {"id": given(item, "id") or canonical(kind, value), "kind": kind, "value": value, "exposed": item.get("exposed") is True or kind in ENTRY_KINDS and not internal(item),
-                "crown_jewel": item.get("crown_jewel") is True, "source": SOURCE, "metadata": {**extra, **{name: item[name] for name in ("status", "port", "protocol", "company_id") if given(item, name)}}}
+                "crown_jewel": item.get("crown_jewel") is True, "source": SOURCE, "metadata": {**extra, **{name: item[name] for name in ASSET_METADATA_FIELDS if given(item, name)}}}
         parent = given(item, "parent_id")
-        nodes.append({**node, "parent_id": parent} if parent in by_id else node)
+        stored = {**node, "parent_id": parent} if parent in by_id else node
+        nodes.append(stored)
+        raw_by_node[stored["id"]] = item
     known = {node["id"]: node for node in nodes}
-    return {"nodes": nodes, "edges": [{"src": node["parent_id"], "dst": node["id"], "kind": link_kind(node["kind"]), "evidence": "ARTEX parent asset"} for node in nodes if node.get("parent_id") in known], "skipped": skipped}
+    asset_ids = {}
+    for node in nodes:
+        if node["kind"] in ("ip", "host", "root_domain", "subdomain"):
+            asset_ids.setdefault(canonical_asset(node["value"]), node["id"])
+    edges, seen_edges = [], set()
+
+    def remember_edge(src, dst, kind, evidence):
+        if src and dst and src != dst and (src, dst, kind) not in seen_edges:
+            seen_edges.add((src, dst, kind))
+            edges.append({"src": src, "dst": dst, "kind": kind, "evidence": evidence})
+
+    for node in nodes:
+        if node.get("parent_id") in known:
+            remember_edge(node["parent_id"], node["id"], link_kind(node["kind"]), "ARTEX parent asset")
+            continue
+        item = raw_by_node[node["id"]]
+        if node["kind"] in ("service", "endpoint"):
+            host_ref = given(item, "ip", "domain", "host")
+            host_id = asset_ids.get(canonical_asset(host_ref)) if host_ref else None
+            remember_edge(host_id, node["id"], link_kind(node["kind"]), "ARTEX asset host")
+        if node["kind"] == "ip":
+            dom = given(item, "domain", "root_domain")
+            if dom and not as_address(canonical_asset(dom)):
+                remember_edge(asset_ids.get(canonical_asset(dom)), node["id"], "resolves_to", "ARTEX asset domain")
+        if node["kind"] == "subdomain":
+            root = given(item, "root_domain")
+            if root and canonical_asset(root) != canonical_asset(node["value"]):
+                remember_edge(asset_ids.get(canonical_asset(root)), node["id"], "exposes", "ARTEX root domain")
+    return {"nodes": nodes, "edges": edges, "skipped": skipped}
 
 
 def asset_kind(value, stated):
@@ -116,7 +192,7 @@ def link_kind(kind):
 
 def named_values(value):
     if isinstance(value, dict):
-        return [text for text in (given(value, "value", "name", "url", "host", "hostname"),) if text]
+        return [text for text in (given(value, "value", "label", "name", "url", "host", "hostname", "ip", "domain"),) if text]
     if isinstance(value, list):
         return [text for item in value for text in named_values(item)]
     return [str(value).strip()] if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip() else []
@@ -140,14 +216,18 @@ def finding_entities(item, asset_names):
 
 
 def technique_of(item):
-    texts = [text for name in ("technique", "mitre", "mitre_attack", "attack_technique", "cwe", "category", "type") for text in scalars(item.get(name)) if text]
+    texts = [text for name in ("technique", "mitre", "mitre_attack", "attack_technique", "cwe", "vulnclass", "category", "type") for text in scalars(item.get(name)) if text]
     attack = next((match.group().upper() for match in map(ATTACK_ID.search, texts) if match), None)
     weakness = next((f"CWE-{match.group(1)}" for match in map(WEAKNESS_ID.search, texts) if match), None)
     return attack or weakness or (one_line(texts[0], 40) if texts else "")
 
 
 def normalize_artex_findings(raw, assets=None):
-    names = {given(item, "id"): given(item, "value", "name") for item in (items_of(assets, "assets") if assets is not None else []) if given(item, "id") and given(item, "value", "name")}
+    names = {}
+    for item in (items_of(assets, "assets") if assets is not None else []):
+        ident, val = given(item, "id"), asset_value(item, given(item, "type", "kind"))
+        if ident and val:
+            names[ident] = val
     return [normalize_finding(item, names) for item in items_of(raw, "findings")]
 
 
@@ -204,8 +284,8 @@ class ArtexClient:
         except ValueError:
             raise ArtexBridgeError(f"the ARTEX answer to {method} {path} is not JSON") from None
 
-    def fetch_assets(self, company_id=None):
-        return self.call("GET", ASSETS_PATH, {"company_id": company_id})
+    def fetch_assets(self, company_id=None, task_id=None):
+        return self.call("GET", ASSETS_PATH, {"company_id": company_id, "task_id": task_id})
 
     def fetch_findings(self, task_id=None):
         return self.call("GET", FINDINGS_PATH, {"task_id": task_id})
@@ -255,6 +335,34 @@ def recommended_heal(assessment, recorded_only=False):
     return None
 
 
+def fetch_assets_for_findings(client, findings, task_id=None, company_id=None):
+    raw = client.fetch_assets(company_id=company_id, task_id=task_id)
+    if task_id is not None or company_id is not None or items_of(raw, "assets"):
+        return raw
+    task_ids = list(dict.fromkeys(tid for item in items_of(findings, "findings") for tid in (given(item, "task_id"),) if tid))
+    if not task_ids:
+        return raw
+    merged, seen, partial = [], set(), False
+    for tid in task_ids[:MAX_TASK_ASSET_FETCHES]:
+        page = client.fetch_assets(task_id=tid)
+        partial = partial or is_partial(page)
+        for asset in items_of(page, "assets"):
+            key = (given(asset, "type", "kind") or "", given(asset, "id") or asset_value(asset, given(asset, "type", "kind")) or "")
+            if key not in seen:
+                seen.add(key)
+                merged.append(asset)
+    return {"assets": merged, "total": len(merged), **({"has_more": True} if partial or len(task_ids) > MAX_TASK_ASSET_FETCHES else {})}
+
+
+def embedded_finding_assets(raw_findings):
+    embedded = []
+    for item in items_of(raw_findings, "findings"):
+        listed = item.get("assets")
+        if isinstance(listed, list):
+            embedded.extend(entry for entry in listed if isinstance(entry, dict))
+    return embedded
+
+
 def assets_named_by(findings):
     found = {}
     for finding in findings:
@@ -270,10 +378,12 @@ def run_opt_in_purple_loop(findings, assets=None, edges=None, adapter=None, evid
     normalized = normalize_artex_findings(findings, assets)
     graph = surface if surface is not None else SurfaceGraph(crown_jewels=world.crown_jewels if world is not None else ())
     mapped = normalize_artex_assets(assets) if assets is not None else {"nodes": [], "edges": [], "skipped": []}
+    embedded = normalize_artex_assets(embedded_finding_assets(findings))
     evidence = collect_evidence(normalized, adapter, evidence_by_finding)
     assessments, heals, skipped = [], [], []
     with graph.transaction():
         graph.ingest_assets(mapped["nodes"], [*mapped["edges"], *(edges or [])], source=SOURCE)
+        graph.ingest_assets(embedded["nodes"], embedded["edges"], source=SOURCE)
         graph.ingest_assets(normalize_artex_assets(assets_named_by(normalized))["nodes"], source=SOURCE)
         for finding in normalized:
             try:

@@ -906,7 +906,7 @@ def cmd_soc_artex(args):
     artex_bridge.require_opt_in(args.opt_in_purple)
     export = read_document(args.artex_export) if args.artex_export else None
     held = export if isinstance(export, dict) else {}
-    given = {"findings": export, "assets": held.get("assets"), "artex_url": args.artex_url, "token_env": args.artex_token_env, "evidence_by_finding": held.get("evidence_by_finding"),
+    given = {"findings": export, "assets": held.get("assets"), "artex_url": args.artex_url, "token_env": args.artex_token_env, "task_id": args.task_id, "evidence_by_finding": held.get("evidence_by_finding"),
              "alerts": read_items(args.alerts, "alerts") if args.alerts else None, "decisions": read_items(args.decisions, "decisions") if args.decisions else None, "opt_in": args.opt_in_purple}
     adapter = load_adapter(args.adapter, options_from(args.adapter_opt)) if args.adapter else None
     with soc_box(args.state_dir or SOC_DIR, box_contract(args.contract, args.state_dir)[1], adapter) as box:
@@ -1404,6 +1404,7 @@ def build_parser():
     p.add_argument("--artex-export", help="JSON export of ARTEX findings, optionally with assets and evidence_by_finding; needs --opt-in-purple")
     p.add_argument("--artex-url", help="read findings and assets from this ARTEX server with GET requests; needs --opt-in-purple")
     p.add_argument("--artex-token-env", default=artex_bridge.TOKEN_ENV, metavar="NAME", help="environment variable with the read-only ARTEX token; its name must contain ARTEX (default ARTEX_TOKEN)")
+    p.add_argument("--task-id", help="optional ARTEX task_id filter when reading findings and assets from --artex-url")
     p.add_argument("--opt-in-purple", action="store_true", help="the operator agreed to run the ARTEX purple loop; it never starts a scan or a retest")
     p.add_argument("--alerts", help="JSON or JSONL alerts from the test window")
     p.add_argument("--decisions", help="Decision JSON lines from triage, such as decisions.jsonl")
