@@ -175,6 +175,12 @@ flowchart TD
     SC["Targets the operator authorized"] --> SW["sweep.py: live services, weak settings, shadow assets"]
     SW --> SU
     SW --> SD["surface-sweep.md"]
+    SW --> AP["autopilot.py: a model proposes, canary audit"]
+    AP -->|"each step"| BO{"boundaries.py"}
+    BO -->|allowed| PR["probe_service, log search, finding, heal draft"]
+    BO -->|"killed, nothing sent"| BL["boundaries.jsonl"]
+    PR --> SU
+    AP --> AD["autopilot-report.md, audit-lessons.md"]
     AX["ARTEX results, after an opt-in"] --> AB["artex_bridge.py"]
     AB --> SU
     AB --> PU
@@ -184,7 +190,7 @@ flowchart TD
     EN --> GR["detection-health.md, siem-health.md, soc-grade.md"]
 ```
 
-None of this asks a model: the outside agent does the thinking, and the software keeps the facts and the rules.
+Of these parts, only `autopilot.py` asks a model. In the others the outside agent does the thinking, and the software keeps the facts and the rules.
 
 | Question | How the software answers it |
 |---|---|
@@ -309,11 +315,13 @@ The rest of this page is for people changing the code. The diagrams are generate
 
 | Module | Imports |
 |---|---|
-| `__main__` | `adapter`, `artex_bridge`, `assets`, `audit`, `box_session`, `clock`, `doctor`, `engineer`, `gates`, `heal`, `http_server`, `integrity`, `mcp_server`, `models`, `mutate`, `policy`, `probe`, `purple`, `query`, `runner`, `scorer`, `skeptic`, `staged`, `surface`, `sweep`, `verify`, `watch` |
+| `__main__` | `adapter`, `artex_bridge`, `assets`, `audit`, `autopilot`, `box_session`, `clock`, `doctor`, `engineer`, `gates`, `heal`, `http_server`, `integrity`, `mcp_server`, `models`, `mutate`, `policy`, `probe`, `purple`, `query`, `runner`, `scorer`, `skeptic`, `staged`, `surface`, `sweep`, `verify`, `watch` |
 | `adapter` | `clock`, `query` |
 | `artex_bridge` | `dossier`, `gates`, `purple`, `soc`, `surface`, `world` |
 | `audit` | `adapter`, `clock`, `frame`, `models`, `runner` |
-| `box_session` | `adapter`, `artex_bridge`, `assets`, `audit`, `clock`, `dossier`, `engineer`, `gates`, `heal`, `policy`, `probe`, `purple`, `query`, `runner`, `schema`, `soc`, `staged`, `surface`, `sweep`, `verify`, `watch`, `world` |
+| `autopilot` | `audit`, `boundaries`, `clock`, `dossier`, `models`, `runner`, `soc`, `surface`, `sweep`, `watch`, `world` |
+| `boundaries` | `clock`, `frame` |
+| `box_session` | `adapter`, `artex_bridge`, `assets`, `audit`, `autopilot`, `boundaries`, `clock`, `dossier`, `engineer`, `gates`, `heal`, `policy`, `probe`, `purple`, `query`, `runner`, `schema`, `soc`, `staged`, `surface`, `sweep`, `verify`, `watch`, `world` |
 | `doctor` | `assets`, `box_session`, `gates`, `http_server`, `mcp_server`, `policy` |
 | `dossier` | `frame`, `runner`, `schema` |
 | `engineer` | `adapter`, `clock`, `dossier`, `gates`, `heal`, `probe`, `query`, `schema`, `soc`, `world` |
@@ -332,7 +340,7 @@ The rest of this page is for people changing the code. The diagrams are generate
 | `soc` | `adapter`, `clock`, `dossier`, `gates`, `runner`, `schema`, `world` |
 | `staged` | `clock`, `dossier`, `models`, `runner`, `verify` |
 | `surface` | `clock`, `dossier`, `gates`, `query`, `schema`, `watch`, `world` |
-| `sweep` | `clock`, `dossier`, `soc`, `surface`, `watch`, `world` |
+| `sweep` | `boundaries`, `clock`, `dossier`, `soc`, `surface`, `watch`, `world` |
 | `verify` | `gates`, `integrity`, `models`, `policy` |
 | `watch` | `adapter`, `audit`, `clock`, `models`, `runner`, `scorer` |
 | `world` | `clock`, `dossier`, `schema`, `watch` |
@@ -386,6 +394,8 @@ Run as `python3 -m harness <command>` from a clone, or as `analyst-in-a-box <com
 | `soc discover`, `soc correlate`, `soc hunts`, `soc purple` | `cmd_soc_discover`, `cmd_soc_correlate`, `cmd_soc_hunts`, `cmd_soc_purple` | the SOC missions from a shell, with no model |
 | `soc surface` | `cmd_soc_surface` | build and print the asset graph, and name products in the logs that are not connected |
 | `soc sweep` | `cmd_soc_sweep` | sweep an authorized scope, or list candidate scopes with `--seed`; exit 2 without `--seed` or `--targets` with `--authorize-scope` |
+| `soc probe` | `cmd_soc_probe` | one closer read-only look at one service; exit 2 without `--authorize-scope` or when a boundary refuses it |
+| `soc autopilot` | `cmd_soc_autopilot` | sweep, model loop inside the boundaries, canary audit; exit 1 when the circuit breaker or the model stopped it |
 | `soc purple --artex-export`, `--artex-url` | `cmd_soc_artex` | the opt-in ARTEX loop; exit 2 without `--opt-in-purple` |
 | `soc heal` | `cmd_soc_heal` | backtest, plan and verify a heal from JSON files, or print the healing report; exit 0 only when nothing is refused or waiting for a person |
 | `soc engineer` | `cmd_soc_engineer` | grade a rule catalog and the log pipeline, validate or tune one rule; exit 1 when a rule fails or has no safe tuning, 2 for bad input |
@@ -587,7 +597,7 @@ Time isolates mutants; renaming is a second layer. Shared accounts (`root`), pla
 | `http_server.py` | `BoxServer`, `Handler` | loopback by default, bearer token, Host check, body limits |
 | `http_server.py` | `ROUTES`, `openapi` | the routes, and the OpenAPI 3.1 document built from them |
 
-#### SOC missions: `world.py`, `surface.py`, `sweep.py`, `artex_bridge.py`, `soc.py`, `purple.py`, `heal.py`, `engineer.py`
+#### SOC missions: `world.py`, `surface.py`, `sweep.py`, `boundaries.py`, `autopilot.py`, `artex_bridge.py`, `soc.py`, `purple.py`, `heal.py`, `engineer.py`
 
 | File | Function or class | Purpose |
 |---|---|---|
@@ -598,9 +608,15 @@ Time isolates mutants; renaming is a second layer. Shared accounts (`root`), pla
 | `world.py` | `WorldModel` | what is known, saved as JSON and Markdown; `discover`, `update`, `unlock_menu`, `onboarding_questions`, `render_markdown` |
 | `surface.py` | `discover_products_in_logs`, `spot_products` | products named by raw log fields, processes, domains and app names, split into connected and not connected |
 | `surface.py` | `SurfaceGraph` | assets and edges merged under one id per name, saved as `asset-graph.json` and `asset-graph.md`; `ingest_assets`, `ingest_events`, `analyze`, `record_finding`. `analyze(assumed_breach=True)` also starts paths at the sweep host and at assets with findings |
+| `surface.py` | `SurfaceGraph.record_snapshot`, `diff_snapshots` | one compact line per sweep or autopilot run in `surface-history.jsonl`, and what changed between two of them |
 | `sweep.py` | `seed_local_scope` | candidate scopes from local routes, neighbors, resolvers and listeners, with no packet sent |
 | `sweep.py` | `require_authorized_scope`, `expand_targets`, `plan_sweep` | refuse before any packet without `authorized=True`, exact targets and a scope within the limits |
-| `sweep.py` | `scan`, `inspect_service` | the only part that sends packets: TCP reach, then one read-only probe per open service. Unknown ports are only listened to |
+| `sweep.py` | `probe_service` | one adaptive read-only probe under a `BoundaryPolicy`; connects to the address that was vetted, so a name cannot change under it |
+| `boundaries.py` | `BoundaryPolicy` | scope, action, HTTP and budget checks that raise before a packet is sent; can be narrowed, never widened; opens its circuit breaker after `max_violations` |
+| `boundaries.py` | `frame_untrusted` | strips control characters, breaks closing tags, caps and wraps device text before a model reads it |
+| `autopilot.py` | `run_autopilot`, `Mission` | baseline sweep, one JSON step per model turn, evidence-bound findings, `defense-graph.json` and `autopilot-report.md` |
+| `autopilot.py` | `audit_autopilot_outputs` | the canary audit: a hash picks the sample, a second prompt tries to refute it, lessons are kept |
+| `sweep.py` | `scan`, `inspect_service` | the sweep's own packets: TCP reach, then one read-only probe per open service. Unknown ports are only listened to |
 | `sweep.py` | `parse_certificate`, `parse_kexinit`, `parse_dns` | bounded readers for bytes that a scanned host controls |
 | `sweep.py` | `synthesize`, `shadow_hosts`, `draft_heals`, `render_sweep_markdown` | observations to findings, graph, unlogged hosts, heal drafts and `surface-sweep.md`; no network |
 | `artex_bridge.py` | `normalize_artex_assets`, `normalize_artex_findings`, `ArtexClient` | read ARTEX's public HTTP answers into the graph and into purple-team findings. Written from the API paths alone, with no ARTEX code |

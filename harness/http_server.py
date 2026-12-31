@@ -92,6 +92,7 @@ ROUTES = (
     Route("POST", "/v1/soc/purple/assess", "assessPurpleFinding", PURPLE_ASSESS.summary, lambda server, body, path: PURPLE_ASSESS.call(server.box, body), PURPLE_ASSESS.schema),
     Route("GET", "/v1/soc/surface", "getSurface", "Read the asset and reachability graph: exposed entry points, attack paths and blind spots.", lambda server, body, path: server.box.map_surface(), in_openapi=False),
     Route("POST", "/v1/soc/sweep", "sweepSurface", OPERATIONS["sweep_surface"].summary, operation("sweep_surface"), schema_of("sweep_surface"), in_openapi=False),
+    Route("POST", "/v1/soc/probe", "probeService", OPERATIONS["probe_service"].summary, operation("probe_service"), schema_of("probe_service"), in_openapi=False),
     Route("POST", "/v1/triage", "triageAlert", OPERATIONS["auto_triage"].summary, operation("auto_triage"), schema_of("auto_triage")),
     *(Route(method, path, route_name, OPERATIONS[name].summary, operation(name), None if method == "GET" else schema_of(name)) for method, path, route_name, name in (
         ("POST", "/v1/soc/discover", "socDiscover", "soc_discover"), ("POST", "/v1/soc/permissions/audit", "auditPermissions", "audit_permissions"),

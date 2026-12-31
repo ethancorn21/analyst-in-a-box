@@ -662,7 +662,7 @@ class ServerTests(unittest.TestCase):
                 self.assertFalse(result["isError"], result)
                 self.assertTrue(holds(result["structuredContent"]), result)
         self.assertEqual({name for name, *_ in SOC_CALLS}, set(TOOLS[10:]) - {"backtest_detection", "plan_heal", "verify_heal", "heal_summary", "audit_rules", "validate_rule", "suggest_rule_tuning", "audit_siem_health",
-                                                                             "map_surface", "discover_log_products", "import_artex_purple", "sweep_surface"})
+                                                                             "map_surface", "discover_log_products", "import_artex_purple", "sweep_surface", "probe_service"})
 
     def test_every_operation_over_http(self):
         with serving(raw_box()) as server:

@@ -1,3 +1,4 @@
+import collections
 import contextlib
 import copy
 import functools
@@ -13,10 +14,15 @@ from .dossier import one_line
 from .gates import is_real, lowered, named_in_contract, scalars
 from .query import flatten
 from .schema import GENERIC_ENTITIES, SHARED_KEYS, key_of
-from .watch import replace_file
+from .watch import repair_last_line, replace_file
 from .world import cell, connector_id, connectors_in, missing_connector
 
-SURFACE_FILE, SURFACE_DOC = "asset-graph.json", "asset-graph.md"
+SURFACE_FILE, SURFACE_DOC, HISTORY_FILE = "asset-graph.json", "asset-graph.md", "surface-history.jsonl"
+MEMORY_FIELDS = ("first_seen", "last_seen", "seen_count", "owner")
+SNAPSHOT_HOSTS, SNAPSHOT_PATHS = ("ip", "host"), 1000
+SNAPSHOT_FACTS = ("protocol", "banner", "server", "title", "status_code", "tls_version", "cert_subject", "cert_issuer", "cert_expires")
+DRIFT_TITLES = {"new_hosts": "new host", "disappeared_hosts": "host gone", "new_services": "new service", "disappeared_services": "service gone", "changed_services": "service changed", "new_findings": "new finding",
+                "resolved_findings": "finding no longer seen", "new_attack_paths": "new attack path", "resolved_attack_paths": "attack path gone"}
 NODE_KINDS = ("root_domain", "subdomain", "ip", "host", "service", "app", "endpoint", "principal", "role", "crown_jewel", "product")
 EDGE_KINDS = ("exposes", "resolves_to", "hosts", "authenticates_to", "assumes_role", "has_access", "calls", "forwards_to", "pivots_to")
 KIND_ALIASES = {"domain": "root_domain", "server": "host", "vm": "host", "device": "host", "workstation": "host", "container": "host", "ip_address": "ip", "url": "endpoint", "api": "endpoint",
@@ -287,11 +293,40 @@ def plain_label(text):
     return re.sub(r"[^\w .:/@-]", " ", str(text)).strip()[:60] or "unnamed"
 
 
+def usable_snapshot(value):
+    return isinstance(value, dict) and all(isinstance(value.get(name), dict) for name in ("hosts", "services", "findings", "attack_paths"))
+
+
+def drift_items(held, names):
+    return [{"id": name, **held[name]} for name in sorted(names)]
+
+
+def changed_items(before, after):
+    found = []
+    for name in sorted(before.keys() & after.keys()):
+        old, new = before[name].get("facts") or {}, after[name].get("facts") or {}
+        changes = {fact: {"before": old.get(fact), "after": new.get(fact)} for fact in SNAPSHOT_FACTS if old.get(fact) != new.get(fact)}
+        if changes:
+            found.append({"id": name, "label": after[name]["label"], "changes": changes})
+    return found
+
+
+def diff_snapshots(previous, current):
+    before, after = (snapshot if usable_snapshot(snapshot) else {"hosts": {}, "services": {}, "findings": {}, "attack_paths": {}} for snapshot in (previous, current))
+    added = {name: drift_items(after[name], after[name].keys() - before[name].keys()) for name in ("hosts", "services", "findings", "attack_paths")}
+    gone = {name: drift_items(before[name], before[name].keys() - after[name].keys()) for name in ("hosts", "services", "findings", "attack_paths")}
+    whole = not before.get("paths_cut") and not after.get("paths_cut")
+    found = {"new_hosts": added["hosts"], "disappeared_hosts": gone["hosts"], "new_services": added["services"], "disappeared_services": gone["services"], "changed_services": changed_items(before["services"], after["services"]),
+             "new_findings": added["findings"], "resolved_findings": gone["findings"], "new_attack_paths": added["attack_paths"] if whole else [], "resolved_attack_paths": gone["attack_paths"] if whole else []}
+    return {"since": before.get("taken_at"), "until": after.get("taken_at"), **found, "has_drift": any(found.values()), "paths_compared": whole}
+
+
 class SurfaceGraph:
     def __init__(self, state_dir=None, crown_jewels=()):
         self.state_dir = state_dir
         self.nodes, self.edges, self.aliases, self.crown_names = {}, {}, {}, []
         self.operator_crown_jewels, self.updated_at, self.depth, self.skipped = list(crown_jewels), None, 0, 0
+        self.remembered, self.sighted, self.last_snapshot = {}, set(), None
         if state_dir and os.path.exists(self.path(SURFACE_FILE)):
             self.load()
 
@@ -303,18 +338,30 @@ class SurfaceGraph:
             with open(self.path(SURFACE_FILE), encoding="utf-8") as handle:
                 saved = json.load(handle)
             nodes = {node["id"]: {**{name: node[name] for name in ("id", "value", "kind", "label", "exposed", "crown_jewel", "monitored")}, "sources": list(node["sources"]),
-                                  "metadata": dict(node["metadata"]), "findings": dict(node["findings"])} for node in saved["nodes"]}
+                                  "metadata": dict(node["metadata"]), "findings": dict(node["findings"]), "answering": node.get("answering"), **self.memory_of(node, saved["updated_at"])} for node in saved["nodes"]}
             edges = {(edge["src"], edge["dst"], edge["kind"]): {**{name: edge[name] for name in ("src", "dst", "kind", "monitored", "evidence")}, "sources": list(edge["sources"])} for edge in saved["edges"]}
             if any(node["kind"] not in NODE_KINDS for node in nodes.values()) or any(src not in nodes or dst not in nodes or kind not in EDGE_KINDS for src, dst, kind in edges):
                 raise SurfaceError("a node or an edge does not fit the graph")
             self.nodes, self.edges, self.aliases = nodes, edges, {str(name): target for name, target in saved["aliases"].items() if target in nodes}
             self.crown_names, self.updated_at = [str(name) for name in saved["crown_jewels"]], saved["updated_at"]
+            self.remembered = {str(name): self.memory_of(held, saved["updated_at"]) for name, held in (saved.get("remembered") or {}).items()}
         except (KeyError, TypeError, AttributeError, ValueError) as error:
             raise SurfaceError(f"{self.path(SURFACE_FILE)} is not a readable asset graph ({type(error).__name__}: {error}); fix it or move it away")
 
+    @staticmethod
+    def memory_of(record, moment=None):
+        count = record.get("seen_count")
+        return {"first_seen": record.get("first_seen") or moment, "last_seen": record.get("last_seen") or moment, "seen_count": count if isinstance(count, int) and count > 0 else 1, "owner": record.get("owner")}
+
+    def note_sightings(self):
+        moment = now()
+        for node in (self.nodes[node_id] for node_id in self.sighted if node_id in self.nodes):
+            node.update(first_seen=node["first_seen"] or moment, last_seen=moment, seen_count=node["seen_count"] + 1)
+        self.sighted = set()
+
     @contextlib.contextmanager
     def transaction(self):
-        names = ("nodes", "edges", "aliases", "crown_names", "operator_crown_jewels", "skipped")
+        names = ("nodes", "edges", "aliases", "crown_names", "operator_crown_jewels", "skipped", "remembered", "sighted")
         before = {name: copy.deepcopy(getattr(self, name)) for name in names} if not self.depth else None
         self.depth += 1
         try:
@@ -326,6 +373,7 @@ class SurfaceGraph:
         finally:
             self.depth -= 1
         if before is not None:
+            self.note_sightings()
             self.updated_at = now()
             self.save()
 
@@ -333,11 +381,11 @@ class SurfaceGraph:
         if not self.state_dir:
             return
         os.makedirs(self.state_dir, exist_ok=True)
-        saved = {"updated_at": self.updated_at, "crown_jewels": self.crown_names, "aliases": self.aliases, "nodes": list(self.nodes.values()), "edges": list(self.edges.values())}
+        saved = {"updated_at": self.updated_at, "crown_jewels": self.crown_names, "aliases": self.aliases, "nodes": list(self.nodes.values()), "edges": list(self.edges.values()), "remembered": self.remembered}
         replace_file(self.path(SURFACE_FILE), json.dumps(saved, indent=1) + "\n")
         replace_file(self.path(SURFACE_DOC), self.render_markdown())
 
-    def add_node(self, identity, kind="host", label=None, exposed=False, crown_jewel=False, monitored=False, source="", metadata=None):
+    def add_node(self, identity, kind="host", label=None, exposed=False, crown_jewel=False, monitored=False, source="", metadata=None, owner=None):
         kind = kind_of(kind)
         value = canonical(kind, identity)[:VALUE_CHARS]
         if not is_real(value):
@@ -352,12 +400,17 @@ class SurfaceGraph:
                 self.skipped += 1
                 return None
             shown = one_line(without_url_secrets(str(label)), VALUE_CHARS) if label else one_line(value, VALUE_CHARS)
-            node = self.nodes[node_id] = {"id": node_id, "value": value, "kind": kind, "label": shown, "exposed": False, "crown_jewel": False, "monitored": False, "sources": [], "metadata": {}, "findings": {}}
+            node = self.nodes[node_id] = {"id": node_id, "value": value, "kind": kind, "label": shown, "exposed": False, "crown_jewel": False, "monitored": False, "sources": [], "metadata": {}, "findings": {}, "answering": None,
+                                          **self.remembered.pop(node_id, {"first_seen": None, "last_seen": None, "seen_count": 0, "owner": None})}
+        node["owner"] = one_line(without_url_secrets(str(owner)), 120) if owner else node["owner"]
         node["kind"] = min(node["kind"], kind, key=SPECIFIC_FIRST.index)
         for name, flag in (("exposed", exposed), ("crown_jewel", crown_jewel or kind == "crown_jewel"), ("monitored", monitored)):
             node[name] = node[name] or flag is True
         node["metadata"] = dict(list({**node["metadata"], **clean_metadata(metadata)}.items())[:METADATA_KEYS])
         self.note_source(node, source)
+        self.sighted.add(node_id)
+        if not self.depth:
+            self.note_sightings()
         return node_id
 
     @staticmethod
@@ -448,7 +501,7 @@ class SurfaceGraph:
             value = canonical_asset(parent_name) + (suffix if suffix.startswith("/") else f":{suffix}")
         listening = listening or any(EVERY_ADDRESS.match(str(asset.get(name) or "").strip()) for name in ("listen", "bind", "address", "listen_address"))
         exposed = asset.get("exposed") is True or asset.get("public") is True or asset.get("internet_facing") is True or bool(listening) and asset.get("exposed") is not False
-        node_id = self.add_node(value, kind, asset.get("label"), exposed, asset.get("crown_jewel") is True, asset.get("monitored") is True, origin, asset.get("metadata"))
+        node_id = self.add_node(value, kind, asset.get("label"), exposed, asset.get("crown_jewel") is True, asset.get("monitored") is True, origin, asset.get("metadata"), given(asset, "owner"))
         if node_id and given(asset, "id"):
             self.aliases[f"{origin}:{given(asset, 'id')}"] = node_id
         return node_id, origin
@@ -523,6 +576,8 @@ class SurfaceGraph:
 
     def forget(self, node_ids):
         gone = set(node_ids)
+        self.remembered.update({node_id: self.memory_of(self.nodes[node_id]) for node_id in gone if node_id in self.nodes})
+        self.remembered = dict(list(self.remembered.items())[-MAX_NODES:])
         self.nodes = {node_id: node for node_id, node in self.nodes.items() if node_id not in gone}
         self.edges = {key: edge for key, edge in self.edges.items() if not gone & {edge["src"], edge["dst"]}}
         self.aliases = {name: target for name, target in self.aliases.items() if target not in gone}
@@ -609,8 +664,7 @@ class SurfaceGraph:
         covered = {edge["dst"] for edge in self.edges.values() if edge["src"] in vantages}
         return vantages | {node["id"] for node in self.nodes.values() if node["findings"] and node["kind"] not in ("principal", "role") and node["id"] not in covered}
 
-    def analyze(self, crown_jewels=None, assumed_breach=False):
-        crowns, unmapped = self.crowned(self.crown_names_with(crown_jewels))
+    def rank_paths(self, crowns, assumed_breach):
         exposed, links = {node["id"] for node in self.nodes.values() if node["exposed"]}, self.links()
         entries = sorted(exposed | (self.assumed_entries() - set(crowns) if assumed_breach else set()))
         seen = {pair: not self.unlogged_steps(self.nodes[pair[1]]) and (self.nodes[pair[1]]["monitored"] or any(edge["monitored"] for edge, _ in found)) for pair, found in links.items()}
@@ -624,7 +678,40 @@ class SurfaceGraph:
             if reached:
                 routes_by_crown[crown] = routes
                 ranked += reached
-        ranked.sort()
+        return entries, links, seen, sorted(ranked), routes_by_crown
+
+    def snapshot(self, source, scope=()):
+        ranked = self.rank_paths(self.crowned(self.crown_names_with())[0], True)[3]
+        present = [node for node in self.nodes.values() if node["answering"] is not False and not node["metadata"].get("vantage")]
+        services = {node["id"]: {"label": node["value"], "facts": {name: node["metadata"][name] for name in SNAPSHOT_FACTS if name in node["metadata"]}} for node in present if node["kind"] == "service"}
+        findings = {f"{node['id']} {name}": {"label": node["value"], **{field: held[field] for field in ("finding_id", "source", "title", "severity")}} for node in present for name, held in node["findings"].items()}
+        paths = {f"{entry} -> {crown}": {"label": f"{self.nodes[entry]['label']} -> {self.nodes[crown]['label']}"} for _, _, entry, crown in ranked[:SNAPSHOT_PATHS]}
+        return {"taken_at": now(), "source": source, "scope": list(scope), "hosts": {node["id"]: {"label": node["label"]} for node in present if node["kind"] in SNAPSHOT_HOSTS}, "services": services, "findings": findings,
+                "attack_paths": paths, "paths_cut": len(ranked) > SNAPSHOT_PATHS}
+
+    def previous_snapshot(self):
+        if self.last_snapshot is None and self.state_dir and os.path.exists(self.path(HISTORY_FILE)):
+            repair_last_line(self.path(HISTORY_FILE))
+            with open(self.path(HISTORY_FILE), encoding="utf-8") as handle:
+                last = next(iter(collections.deque((line for line in handle if line.strip()), 1)), "null")
+            with contextlib.suppress(ValueError):
+                found = json.loads(last)
+                self.last_snapshot = found if usable_snapshot(found) else None
+        return self.last_snapshot
+
+    def record_snapshot(self, source, scope=(), previous=None):
+        previous, current = previous or self.previous_snapshot(), self.snapshot(source, scope)
+        if self.state_dir:
+            os.makedirs(self.state_dir, exist_ok=True)
+            with open(self.path(HISTORY_FILE), "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(current, separators=(",", ":")) + "\n")
+        self.last_snapshot = current
+        return diff_snapshots(previous, current) if previous else None
+
+    def analyze(self, crown_jewels=None, assumed_breach=False):
+        crowns, unmapped = self.crowned(self.crown_names_with(crown_jewels))
+        entries, links, seen, ranked, routes_by_crown = self.rank_paths(crowns, assumed_breach)
+        exposed = {node["id"] for node in self.nodes.values() if node["exposed"]}
         studied = [self.describe_path(entry, crown, routes_by_crown[crown], links, seen) for _, _, entry, crown in ranked[:STUDIED_PATHS]]
         return {"nodes_total": len(self.nodes), "edges_total": len(self.edges), "exposed_count": len(exposed), "crown_jewel_count": len(crowns), "reachable_crown_jewels": len(routes_by_crown),
                 "unmonitored_nodes": sum(not self.sees(node) for node in self.nodes.values()), "attack_paths_total": len(ranked), "attack_paths": studied[:SHOWN_PATHS],

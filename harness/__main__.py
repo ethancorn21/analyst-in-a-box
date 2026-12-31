@@ -9,7 +9,7 @@ import sys
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
-from . import __version__, artex_bridge, assets, audit, doctor, engineer, heal, mutate, probe, purple, scorer, surface, sweep, watch
+from . import __version__, artex_bridge, assets, audit, autopilot, doctor, engineer, heal, mutate, probe, purple, scorer, surface, sweep, watch
 from .adapter import AdapterError, load_adapter
 from .box_session import MIN_CONFIDENCE, OPERATIONS, AnalystBox, gate_payload
 from .clock import iso, parse_duration, parse_time
@@ -931,6 +931,50 @@ def cmd_soc_sweep(args):
     return print_result(args, found, sweep_lines(found, folder))
 
 
+def probe_lines(found):
+    lines = [f"{found['service']} [{found['outcome']}] {found['protocol']}: {sweep.service_summary(found) or 'it says nothing'}"]
+    for title, place in (("page", found), ("redirect", found["redirect"])):
+        page = (place or {}).get("http")
+        lines += [f"  {title}: HTTP {page['status_code']} at {page['path']}" + (f", Location: {page['location']}" if page["location"] else "") + (f", clock off by {page['clock_skew_seconds']} s" if page["clock_skew_seconds"] else "")] if page else []
+        lines += [f"  [{item['severity']}] {item['category']}: {item['evidence']}" for item in place["findings"]] + [f"  note: {note}" for note in place["notes"]] if place else []
+    return lines
+
+
+def cmd_soc_probe(args):
+    if not args.authorize_scope:
+        raise UsageError("pass --authorize-scope once the operator confirmed that they own this target or may assess it. No packet was sent")
+    with soc_box(existing_state(args)) as box:
+        found = box.probe_service(args.target, args.port, True, split_words(args.authorized_targets) or [args.target], args.protocol, args.path, args.method, args.follow_redirect, args.timeout)
+    return print_result(args, found, probe_lines(found))
+
+
+def autopilot_lines(found, folder):
+    audited = found["audit"]
+    lines = [f"Autopilot: {found['status']} after {found['turns']} turn(s) and {found['probes_run']} probe(s). {found['summary']}".rstrip(),
+             f"Baseline: {found['baseline']['live_hosts']} live host(s), {found['baseline']['shadow_hosts']} without confirmed logs, {found['baseline']['findings']} finding(s)", "", "Findings:"]
+    lines += [f"  [{item['severity']}] {item['asset']}: {item['title']} ({', '.join(item['evidence_refs'])})" for item in found["semantic_findings"]] or ["  none"]
+    lines += ["", "Killed actions:"] + ([f"  {item['rule']}: {item['detail']}" for item in found["violations"]] or ["  none"])
+    lines += ["", f"Changes since the last snapshot: {'first snapshot' if found['drift'] is None else 'yes' if found['drift']['has_drift'] else 'none'}", f"Heals drafted: {len(found['heals'])}, nothing was changed",
+              f"Canary audit: {audited['sampled']} of {audited['items']} sampled, {audited['audited']} audited, {audited['overturned']} overturned, {audited['queued']} waiting", *(f"note: {note}" for note in found["notes"])]
+    return lines + ["", f"SOC grade: {found['soc_grade']['grade'] or 'not measured yet'}", f"Written to {os.path.join(folder, autopilot.REPORT_DOC)}, {autopilot.GRAPH_FILE}, {surface.SURFACE_DOC} and {engineer.GRADE_DOC}"]
+
+
+def cmd_soc_autopilot(args):
+    targets, ports = split_words(args.targets), split_words(args.ports)
+    if not targets or not args.authorize_scope:
+        raise UsageError("pass --targets with --authorize-scope once the operator confirmed that scope. No packet was sent")
+    if not all(port.isdigit() for port in ports):
+        raise UsageError("--ports takes whole numbers, such as 22,80,443")
+    client, auditor = (autopilot.client_for(resolve_spec(name, args.models, {"base_url": base}), tool) if name else None for name, base, tool in (
+        (args.model, args.base_url, "autopilot"), (args.audit_model, None, "canary")))
+    with soc_box(args.state_dir or SOC_DIR) as box:
+        found = autopilot.run_autopilot(box, targets, True, client=client, goal=args.goal, ports=[int(port) for port in ports] or None, max_turns=args.max_turns, max_probes=args.max_probes, max_violations=args.max_violations,
+                                        timeout=args.timeout, concurrency=args.concurrency, crown_jewels=args.crown_jewels, audit_rate=args.audit_rate, audit_client=auditor, audit_delay=args.audit_delay, local_log_paths=args.local_logs)
+        folder = box.world.state_dir
+    print_result(args, found, autopilot_lines(found, folder))
+    return 1 if found["status"] in autopilot.STOPPED_EARLY else 0
+
+
 def artex_lines(found):
     lines = ["ARTEX purple loop (opted in):"] + [f"  {item['finding_id']} [{item['status']}] {item['title']}" for item in found["assessments"]]
     lines += [f"  {item['finding_id']} [skipped] {item['reason']}" for item in found["skipped"]] + ["", "Recommended heals (drafts, nothing was changed):"]
@@ -1404,7 +1448,7 @@ def build_parser():
     p.add_argument("--json", action="store_true", help="print the full report as JSON")
     p.set_defaults(func=cmd_doctor)
 
-    actions = sub.add_parser("soc", help="run the proactive SOC jobs: discover, surface, sweep, correlate, hunts, purple, heal, engineer").add_subparsers(dest="soc_action", required=True)
+    actions = sub.add_parser("soc", help="run the proactive SOC jobs: discover, surface, sweep, probe, autopilot, correlate, hunts, purple, heal, engineer").add_subparsers(dest="soc_action", required=True)
 
     def soc_action(name, func, help_text, state_help):
         p = actions.add_parser(name, help=help_text)
@@ -1439,6 +1483,36 @@ def build_parser():
     p.add_argument("--max-hosts", type=int, default=sweep.DEFAULT_HOSTS, help=f"most addresses in one sweep (default {sweep.DEFAULT_HOSTS}, at most {sweep.HOST_CEILING})")
     p.add_argument("--concurrency", type=int, default=sweep.DEFAULT_CONCURRENCY, help=f"connections at once (default {sweep.DEFAULT_CONCURRENCY}, at most {sweep.CONCURRENCY_CEILING})")
     p.add_argument("--crown-jewels", nargs="*", help="exact names or addresses that matter most; those in the world model count too")
+
+    p = soc_action("probe", cmd_soc_probe, "take one closer read-only look at one service you are authorized to assess; exit 2 without --authorize-scope or when a boundary refuses it", f"where killed actions are logged (default {SOC_DIR} when it exists)")
+    p.add_argument("--target", required=True, help="one IP address or host name")
+    p.add_argument("--port", required=True, type=int)
+    p.add_argument("--authorize-scope", action="store_true", help="the operator owns this target or may assess it")
+    p.add_argument("--authorized-targets", nargs="*", help="the confirmed scope, when it is not just --target: IP addresses, host names or CIDRs")
+    p.add_argument("--protocol", choices=sweep.PROTOCOLS, default=sweep.AUTO, help="auto picks by port; banner only listens (default auto)")
+    p.add_argument("--path", default="/", help="page to read over http or https (default /)")
+    p.add_argument("--method", default="GET", help="GET, HEAD or OPTIONS (default GET)")
+    p.add_argument("--follow-redirect", action="store_true", help="follow one redirect, only to the same host")
+    p.add_argument("--timeout", type=float, default=sweep.PROBE_TIMEOUT, help=f"seconds to wait for each answer, 0.1 to 5 (default {sweep.PROBE_TIMEOUT})")
+
+    p = soc_action("autopilot", cmd_soc_autopilot, "sweep an authorized scope, then let a model explore it read-only inside software-enforced boundaries, and audit a sample of its findings; exit 1 when the circuit breaker or the model stopped it", writes)
+    p.add_argument("--targets", nargs="*", help="IP addresses, host names or CIDRs, separated by spaces or commas")
+    p.add_argument("--authorize-scope", action="store_true", help="the operator owns these targets or may assess them")
+    p.add_argument("--model", help="profile in --models, or provider:model; without it only the baseline sweep runs")
+    p.add_argument("--models", default=DEFAULT_MODELS)
+    p.add_argument("--base-url")
+    p.add_argument("--goal", help="what to look for; default: explain what the baseline sweep could not")
+    p.add_argument("--ports", nargs="*", help="TCP ports of the baseline sweep, separated by spaces or commas")
+    p.add_argument("--max-turns", type=int, default=25, help="most model turns, at most 200 (default 25)")
+    p.add_argument("--max-probes", type=int, default=60, help="most adaptive probes after the sweep, at most 500 (default 60)")
+    p.add_argument("--max-violations", type=int, default=3, help="killed actions that end the run, 1 to 20 (default 3)")
+    p.add_argument("--audit-rate", type=float, default=0.10, help="share of findings and closed cases that get a second look (default 0.10)")
+    p.add_argument("--audit-model", help="auditor profile; default --model. Use a different, stronger model family")
+    p.add_argument("--audit-delay", default="6h", help="when a sampled item is due for its second look if no model can take it now (default 6h)")
+    p.add_argument("--crown-jewels", nargs="*", help="exact names or addresses that matter most; those in the world model count too")
+    p.add_argument("--local-logs", nargs="*", help="log files the model may search, read-only, such as /var/log/auth.log; matching lines are sent to the model (default none)")
+    p.add_argument("--timeout", type=float, default=1.5, help="seconds to wait for each answer, 0.1 to 5 (default 1.5)")
+    p.add_argument("--concurrency", type=int, default=sweep.DEFAULT_CONCURRENCY, help=f"connections at once in the sweep (default {sweep.DEFAULT_CONCURRENCY}, at most {sweep.CONCURRENCY_CEILING})")
 
     p = soc_action("correlate", cmd_soc_correlate, "group related alerts into incidents", reads)
     p.add_argument("--alerts", required=True, help="JSON or JSONL alerts, or - for stdin")

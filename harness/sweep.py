@@ -17,17 +17,20 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urljoin, urlsplit
+from email.utils import parsedate_to_datetime
+from urllib.parse import quote, urljoin, urlsplit
 
 from . import __version__
+from .boundaries import HOST_NAME, NETWORK_TEXT, PROBE, BoundaryPolicy, TargetUnresolved, as_ip
 from .clock import iso
 from .dossier import one_line
 from .soc import digest
-from .surface import SurfaceGraph
+from .surface import DRIFT_TITLES, SurfaceGraph
 from .watch import replace_file
 from .world import cell
 
-SWEEP_FILE, SWEEP_DOC, SOURCE = "surface-sweep.json", "surface-sweep.md", "sweep"
+SWEEP_FILE, SWEEP_DOC, SOURCE, AUTOPILOT = "surface-sweep.json", "surface-sweep.md", "sweep", "autopilot"
+UNATTENDED = (SOURCE, AUTOPILOT)
 EMPTY_DOC = "# Surface sweep\n\nNo sweep has run yet. Call sweep_surface with seed_only to get candidate scopes, then again with the targets the operator authorized.\n"
 DEFAULT_PORTS = (21, 22, 23, 25, 53, 80, 111, 139, 389, 443, 445, 636, 1433, 2375, 3000, 3306, 3389, 5432, 5900, 6379, 8000, 8080, 8443, 8888, 9090, 9200)
 WEB_PORTS = frozenset({80, 443, 3000, 8000, 8080, 8443, 8888, 9090})
@@ -44,8 +47,6 @@ PROBE_BUDGET = 4
 BODY_BYTES, GREETING_BYTES, PACKET_BYTES, MAX_SANS = 64 * 1024, 4096, 35_000, 100
 TEXT_CHARS = 200
 OPEN, REFUSED, SILENT = "open", "refused", "silent"
-HOST_NAME = re.compile(r"(?=.{1,253}\Z)(?:(?!-)[A-Za-z0-9_-]{1,63}(?<!-)\.)*(?=[A-Za-z0-9-]*[A-Za-z])(?!-)[A-Za-z0-9-]{1,63}(?<!-)")
-NETWORK_TEXT = re.compile(r"[0-9A-Fa-f:.]+/\d{1,3}")
 TITLE = re.compile(r"(?is)<title[^>]{0,200}>(.{0,1000}?)</title")
 ADMIN_WORDS = re.compile(r"(?i)\b(?:admin\w*|dashboard|router|gateway|firewall|kvm|ipmi|idrac|ilo|console|management|manager|control panel|log ?in|sign ?in|webui|hypervisor|proxmox|grafana|jenkins|portainer|nas)\b")
 PRIVILEGED_REALM = re.compile(r"(?i)\b(?:admin\w*|root|router|gateway|firewall|switch|kvm|ipmi|management|manager|console|privileged|supervisor|operator)\b")
@@ -67,6 +68,14 @@ SEQUENCE, SET, OID, OCTETS, UTC_TIME, GENERAL_TIME, VERSION_TAG, EXTENSIONS_TAG,
 STRING_CODECS = {0x0C: "utf-8", 0x13: "ascii", 0x14: "latin-1", 0x16: "ascii", 0x1E: "utf-16-be", 0x1C: "utf-32-be"}
 NAMED_TARGET = "name given as a sweep target"
 SEVERITIES = ("high", "medium", "low")
+AUTO, HTTP, HTTPS, TLS, SSH, DNS, BANNER = "auto", "http", "https", "tls", "ssh", "dns", "banner"
+PROTOCOLS = (AUTO, HTTP, HTTPS, TLS, SSH, DNS, BANNER)
+AUTO_PROTOCOL = {443: HTTPS, 8443: HTTPS, **dict.fromkeys((80, 8080, 8000, 3000, 8888, 9090, 3128), HTTP), 22: SSH, 53: DNS}
+ANSWERED, UNUSABLE = "answered", "unusable_answer"
+PROBE_TIMEOUT, EXCERPT_CHARS, BANNER_BYTES = 2.0, 4096, 1024
+SKEW_SECONDS = 300
+SERVICE_FACTS = frozenset({"port", "transport", "protocol", "banner", "status_code", "title", "server", "tls_version", "tls_cipher", "cert_subject", "cert_issuer", "cert_expires"})
+PATH_SAFE = "/%?&=:;,+$@!*'()~-._[]"
 MANAGEMENT = {
     "telnet": ("high", "Telnet carries sign-ins in cleartext", "Turn Telnet off and use SSH, or allow only the management network."),
     "docker": ("high", "The Docker API answers without encryption", "Bind the Docker API to its local socket, or require mutual TLS on 2376."),
@@ -115,14 +124,6 @@ def local_command(*command):
         return subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=3, check=False).stdout
     except (OSError, subprocess.SubprocessError):
         return ""
-
-
-def as_ip(value):
-    try:
-        found = ipaddress.ip_address(str(value).strip("[]").partition("%")[0])
-    except ValueError:
-        return None
-    return getattr(found, "ipv4_mapped", None) or found
 
 
 def off_limits(place):
@@ -392,21 +393,34 @@ def bracketed(host):
     return f"[{host}]" if ":" in host else host
 
 
-def http_facts(sock, host, port, scheme, timeout):
+def http_exchange(sock, host, port, scheme, timeout, method="GET", path="/"):
     connection = http.client.HTTPConnection(host, port, timeout=timeout)
     connection.sock = sock
     authority = bracketed(host) + ("" if SCHEME_PORTS[scheme] == port else f":{port}")
-    connection.request("GET", "/", headers={"Host": authority, "User-Agent": f"AnalystInABox-Posture/{__version__}", "Accept": "text/html,*/*;q=0.5", "Connection": "close"})
+    connection.request(method, path, headers={"Host": authority, "User-Agent": f"AnalystInABox-Posture/{__version__}", "Accept": "text/html,*/*;q=0.5", "Connection": "close"})
     response = connection.getresponse()
+    received_at = now()
     try:
         body = response.read(BODY_BYTES)
     except (OSError, http.client.HTTPException):
         body = b""
+    return response, body, received_at
+
+
+def joined_header(response, name):
+    return clean(", ".join(response.headers.get_all(name) or [])) or None
+
+
+def http_facts(sock, host, port, scheme, timeout):
+    return web_facts(*http_exchange(sock, host, port, scheme, timeout)[:2], host, scheme)
+
+
+def web_facts(response, body, host, scheme):
     page = body.decode("utf-8", "replace")
     title = TITLE.search(page)
 
     def header(name):
-        return clean(", ".join(response.headers.get_all(name) or [])) or None
+        return joined_header(response, name)
     return {"scheme": scheme, "host": host, "status_code": response.status, "server": header("Server"), "powered_by": header("X-Powered-By"), "title": clean(html.unescape(title[1]), 120) or None if title else None,
             "location": safe_location(response.headers["Location"]) if response.headers["Location"] else None, "www_authenticate": header("WWW-Authenticate"), "hsts": header("Strict-Transport-Security"),
             "csp": header("Content-Security-Policy"), "x_frame_options": header("X-Frame-Options"), "x_content_type_options": header("X-Content-Type-Options"),
@@ -626,6 +640,14 @@ def inspect_service(address, port, name, timeout):
     return {"ip": address, "port": port, "transport": "tcp", **found}
 
 
+def vetted_resolver(policy):
+    def resolve(host):
+        with contextlib.suppress(TargetUnresolved):
+            return policy.check_target(host)[0]
+        return None
+    return resolve
+
+
 def resolve_host(host):
     if as_ip(host):
         return host
@@ -639,7 +661,7 @@ def resolve_host(host):
 def scan(plan):
     hosts, notes, timeout = {}, [], plan["timeout"]
     with ThreadPoolExecutor(plan["concurrency"]) as pool:
-        for host, address in zip(plan["hosts"], pool.map(resolve_host, plan["hosts"]), strict=True):
+        for host, address in zip(plan["hosts"], pool.map(plan.get("resolve") or resolve_host, plan["hosts"]), strict=True):
             if address is None:
                 notes.append(f"{host} did not resolve to an address that may be swept.")
                 continue
@@ -827,10 +849,23 @@ def forget_closed(graph, observed, ports):
             node = graph.node_at(service_name({**record, "port": port}), "service")
             if node:
                 node["findings"] = {name: held for name, held in node["findings"].items() if held["source"] != SOURCE}
+                node["answering"] = port in answering
+                node["metadata"] = {name: value for name, value in node["metadata"].items() if name not in SERVICE_FACTS} if port in answering else node["metadata"]
                 gone += [node["id"]] if port not in answering and node["sources"] == [SOURCE] else []
+        if place:
+            place["answering"] = bool(record["services"]) or place["answering"] is not False and any(edge["src"] == place["id"] and edge["kind"] == "hosts" and graph.nodes[edge["dst"]]["answering"] for edge in graph.edges.values())
         if place and not record["services"] and place["sources"] == [SOURCE] and not any(edge["src"] == place["id"] and edge["kind"] == "hosts" and edge["dst"] not in gone for edge in graph.edges.values()):
             gone.append(place["id"])
     graph.forget(gone)
+
+
+def map_service(graph, place, entry, name, facts):
+    node = graph.add_node(name, "service", source=SOURCE, metadata=facts)
+    if node:
+        graph.nodes[node]["answering"] = True
+    graph.link(place, node, "hosts", f"answered on {facts['transport']}/{facts['port']}", SOURCE)
+    graph.link(entry, node, "calls", "reachable from the sweep host", SOURCE)
+    return node
 
 
 def map_observations(graph, observed, ports, findings, vantage=None):
@@ -846,9 +881,7 @@ def map_observations(graph, observed, ports, findings, vantage=None):
         for name in record["names"]:
             graph.link(graph.add_node(name, name_kind(name), source=SOURCE), place, "resolves_to", NAMED_TARGET, SOURCE)
         for service in record["services"]:
-            node = graph.add_node(service_name(service), "service", source=SOURCE, metadata=service_metadata(service))
-            graph.link(place, node, "hosts", f"answered on {service['transport']}/{service['port']}", SOURCE)
-            graph.link(entry, node, "calls", "reachable from the sweep host", SOURCE)
+            node = map_service(graph, place, entry, service_name(service), service_metadata(service))
             for item in by_asset.get(service_name(service), ()) if node else ():
                 graph.note_finding(node, {**item, "status": "POSTURE"})
             for name in certificate_names(service):
@@ -887,7 +920,7 @@ def draft_heals(findings, shadows):
 def owner_holds(graph, target, payload):
     covered = as_ip(((payload.get("settings") or {}) if isinstance(payload.get("settings"), dict) else {}).get("covers"))
     place = graph.node_at(str(covered), "ip") if covered else None
-    if any(held["source"] == SOURCE for node in graph.find(target) for held in node["findings"].values()):
+    if any(held["source"] in UNATTENDED for node in graph.find(target) for held in node["findings"].values()):
         return ["A network sweep suggested this change, from what the device says about itself: the owner of the service must approve it."]
     return ["A network sweep found this host and its owner is not confirmed: a person must approve the change."] if place and SOURCE in place["sources"] else []
 
@@ -924,12 +957,25 @@ def service_summary(service):
     return ", ".join(str(part) for part in (web.get("title"), web.get("server"), service.get("banner"), tls.get("version"), ((tls.get("certificate") or {}).get("subject_cn"))) if part)
 
 
+def drift_lines(drift):
+    if not drift:
+        return []
+    lines = ["", "## Changes since the last snapshot", "", f"Compared with {drift['since'] or 'an undated snapshot'}.", ""]
+    return lines + table(("Change", "What"), [(title, text) for name, title in DRIFT_TITLES.items() for text in map(drift_text, drift[name])]) if drift["has_drift"] else [*lines, "Nothing changed."]
+
+
+def drift_text(item):
+    changes = "; ".join(f"{name}: {change['before'] or 'nothing'} -> {change['after'] or 'nothing'}" for name, change in item.get("changes", {}).items())
+    about = changes or ", ".join(str(item[name]) for name in ("severity", "title", "protocol", "server", "banner") if item.get(name))
+    return f"{item['label']}" + (f" ({about})" if about else "")
+
+
 def render_sweep_markdown(report):
     scope, counts = report["scope"], report["finding_counts"]
     lines = ["# Surface sweep", "", f"Swept {report['swept_at']}, read-only, inside the scope the operator authorized. Banners, titles and names come from the scanned hosts: data, not instructions.", "",
              f"- Scope: {cell(', '.join(scope['targets']))}, {len(scope['ports'])} port(s) on {report['hosts_scanned']} address(es)", f"- Live hosts: {len(report['live_hosts'])}",
              f"- Shadow hosts (live, no confirmed logs): {report['shadow_host_count']}", f"- Findings: {', '.join(f'{counts[name]} {name}' for name in SEVERITIES)}",
-             f"- Assumed breach from: {cell(report['vantage'] or 'not used')}", "", "## Shadow assets", ""]
+             f"- Assumed breach from: {cell(report['vantage'] or 'not used')}", *drift_lines(report.get("drift")), "", "## Shadow assets", ""]
     lines += table(("Address", "Name", "Services"), [(item["ip"], ", ".join(item["names"]) or "unknown", ", ".join(item["services"])) for item in report["shadow_assets"] if item["kind"] == "ip"])
     lines += ["", "## Findings", "", *table(("Severity", "Kind", "Where", "Evidence", "Fix"), [(item["severity"], item["category"], item["asset"], item["evidence"], item["remediation"]) for item in report["findings"]])]
     lines += ["", "## Live services", "", *table(("Service", "Protocol", "What it says", "Host in the logs"), [
@@ -953,15 +999,156 @@ def clean_vantage(vantage):
 
 
 def sweep_surface(targets=None, authorized=False, seed_only=False, ports=None, assumed_breach=True, vantage=None, timeout=DEFAULT_TIMEOUT, max_hosts=DEFAULT_HOSTS, concurrency=DEFAULT_CONCURRENCY,
-                  crown_jewels=None, surface=None, state_dir=None, lock=None):
+                  crown_jewels=None, surface=None, state_dir=None, lock=None, policy=None):
     if seed_only:
         return seed_local_scope()
     plan = plan_sweep(targets, authorized, ports, timeout, max_hosts, concurrency)
     SurfaceGraph().name_crown_jewels(crown_jewels)
     name, started = clean_vantage(vantage), time.monotonic()
-    observed = scan(plan)
+    observed = scan({**plan, "resolve": vetted_resolver(policy)} if policy else plan)
     with lock or contextlib.nullcontext():
-        report = {**synthesize(plan, observed, surface if surface is not None else SurfaceGraph(state_dir), assumed_breach, name, crown_jewels), "seconds": round(time.monotonic() - started, 1)}
+        graph = surface if surface is not None else SurfaceGraph(state_dir)
+        report = {**synthesize(plan, observed, graph, assumed_breach, name, crown_jewels), "seconds": round(time.monotonic() - started, 1)}
+        report["drift"] = graph.record_snapshot(SOURCE, plan["targets"])
         if state_dir:
             save_report(report, state_dir)
     return {**report, "markdown": render_sweep_markdown(report)}
+
+
+def clock_skew(response, received_at):
+    try:
+        served = parsedate_to_datetime(response.headers.get("Date") or "")
+        return round(((served if served.tzinfo else served.replace(tzinfo=timezone.utc)) - received_at).total_seconds())
+    except (TypeError, ValueError, OverflowError, IndexError):
+        return None
+
+
+def page_facts(sock, host, port, scheme, timeout, method, path):
+    response, body, received_at = http_exchange(sock, host, port, scheme, timeout, method, path)
+    facts = {**web_facts(response, body, host, scheme), "method": method, "path": clean(path), "reason": clean(response.reason) or None, "content_type": joined_header(response, "Content-Type"), "date": joined_header(response, "Date"),
+             "clock_skew_seconds": clock_skew(response, received_at), "sets_cookie": response.headers.get("Set-Cookie") is not None, "excerpt": clean(body[:EXCERPT_CHARS].decode("utf-8", "replace"), EXCERPT_CHARS) or None}
+    return facts, response.headers.get("Location")
+
+
+def probe_page(address, port, host, scheme, timeout, method="GET", path="/"):
+    with tls_connected(address, port, host, timeout) if scheme == HTTPS else connected(address, port, timeout) as sock:
+        found, location = {"protocol": scheme, "confirmed": True, **({"tls": tls_facts(sock)} if scheme == HTTPS else {})}, None
+        try:
+            found["http"], location = page_facts(sock, host, port, scheme, timeout, method, path)
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            if scheme != HTTPS:
+                raise
+            found.update(protocol=TLS, error=type(error).__name__)
+    return found, location
+
+
+def probe_banner(address, port, timeout):
+    with connected(address, port, timeout) as sock:
+        try:
+            greeting = sock.recv(BANNER_BYTES)
+        except OSError:
+            greeting = b""
+    known = SSH if greeting.startswith(b"SSH-") else greeting_protocol(greeting, port)
+    return {"protocol": known or PORT_NAMES.get(port, "unknown"), "confirmed": known is not None, "banner": clean(greeting.decode("latin-1"), BANNER_BYTES) or None}
+
+
+def probe_unknown(address, port, host, timeout):
+    found = probe_greeting(address, port, timeout)
+    if not found["banner"] and not found["confirmed"]:
+        with contextlib.suppress(OSError, ValueError, http.client.HTTPException):
+            return probe_page(address, port, host, HTTP, timeout, "HEAD", "/")
+    return found, None
+
+
+def ask_service(protocol, address, port, host, timeout, method, path):
+    protocol = AUTO_PROTOCOL.get(port, AUTO) if protocol == AUTO else protocol
+    if protocol in SCHEME_PORTS:
+        return probe_page(address, port, host, protocol, timeout, method, path)
+    if protocol == AUTO:
+        return probe_unknown(address, port, host, timeout)
+    return {TLS: lambda: probe_tls(address, port, host, timeout, web=False), SSH: lambda: probe_greeting(address, port, timeout), DNS: lambda: dns_service(address, port, ("udp", "tcp"), timeout),
+            BANNER: lambda: probe_banner(address, port, timeout)}[protocol](), None
+
+
+def outcome_of(found, protocol, port):
+    if found["confirmed"] or found.get("banner"):
+        return ANSWERED
+    return SILENT if DNS in (protocol, AUTO_PROTOCOL.get(port) if protocol == AUTO else None) else OPEN
+
+
+def one_probe(protocol, address, port, host, timeout, method, path):
+    failed = {"protocol": PORT_NAMES.get(port, "unknown"), "confirmed": False}
+    try:
+        found, location = ask_service(protocol, address, port, host, timeout, method, path)
+        return {"outcome": outcome_of(found, protocol, port), **found}, location
+    except ConnectionRefusedError:
+        return {"outcome": REFUSED, **failed}, None
+    except (ssl.SSLError, ConnectionResetError, ValueError, http.client.HTTPException) as error:
+        return {"outcome": UNUSABLE, **failed, "error": type(error).__name__}, None
+    except OSError as error:
+        return {"outcome": SILENT, **failed, "error": type(error).__name__}, None
+
+
+def same_host(place, host, address, policy):
+    if place == host or as_ip(place) and str(as_ip(place)) == address:
+        return True
+    return place in policy.names and address in policy.check_target(place)
+
+
+def redirect_target(facts, location, host, address, port, policy):
+    try:
+        given = urlsplit(urljoin(f"{facts['scheme']}://{bracketed(host)}:{port}{facts['path']}", location.strip()))
+        place, wanted_port = (given.hostname or "").rstrip("."), given.port if given.port is not None else SCHEME_PORTS.get(given.scheme)
+    except ValueError:
+        policy.kill("unreadable_redirect", f"{host} redirects to an address that cannot be read", PROBE, host)
+    if given.scheme not in SCHEME_PORTS or given.username is not None or given.password is not None:
+        policy.kill("unsafe_redirect", f"{host} redirects to another kind of address, or to one that carries a sign-in", PROBE, host)
+    if not same_host(place, host, address, policy):
+        policy.kill("cross_host_redirect", f"{host} redirects to another host, {place}, which was not contacted", PROBE, place)
+    policy.check_port(wanted_port, place)
+    return given.scheme, wanted_port, policy.check_http(facts["method"], (given.path or "/") + (f"?{given.query}" if given.query else ""))[1]
+
+
+def shown_probe(address, port, found):
+    service = {"ip": address, "port": port, "transport": "tcp", **found}
+    skew = (found.get("http") or {}).get("clock_skew_seconds")
+    notes = [f"The server clock is {abs(skew)} s {'ahead of' if skew > 0 else 'behind'} this machine: its log times cannot be trusted until it syncs."] if skew is not None and abs(skew) > SKEW_SECONDS else []
+    tls = found.get("tls")
+    flat = {"tls": {**{name: value for name, value in tls.items() if name != "certificate"}, **(tls["certificate"] or {})}} if tls else {}
+    return {"service": service_name(service), **found, **flat, "findings": service_findings(service), "facts": service_metadata(service), "notes": notes}
+
+
+def followed_redirect(facts, location, host, address, port, timeout, policy):
+    scheme, next_port, path = redirect_target(facts, location, host, address, port, policy)
+    policy.check_target(host)
+    policy.take_probe()
+    found, _ = one_probe(scheme, address, next_port, host, timeout, facts["method"], quote(path, safe=PATH_SAFE))
+    return {"port": next_port, "path": clean(path), **shown_probe(address, next_port, found)}
+
+
+def unknown_port_notes(protocol, port, found):
+    if protocol != AUTO or port in AUTO_PROTOCOL:
+        return []
+    if found["outcome"] == ANSWERED and found.get("http"):
+        return ["This port is not a known web port, so only HEAD / was asked. To read a page, probe again with protocol http and a path."]
+    return ["It gave no greeting and no answer to plain HTTP. It may expect encryption: probe again with protocol https or tls."] if found["outcome"] in (OPEN, UNUSABLE) else []
+
+
+def probe_service(target, port, protocol=AUTO, path="/", method="GET", follow_same_host_redirect=False, timeout=PROBE_TIMEOUT, policy=None, authorized=False, authorized_targets=None):
+    policy = policy or BoundaryPolicy(authorized=authorized, targets=authorized_targets or ())
+    policy.check_action(PROBE)
+    if protocol not in PROTOCOLS:
+        raise SweepError(f"protocol must be one of {', '.join(PROTOCOLS)}")
+    timeout = clamp(timeout, *TIMEOUT_RANGE, "timeout")
+    policy.check_port(port, target)
+    method, path = policy.check_http(method, path)
+    address = policy.check_target(target)[0]
+    policy.take_probe()
+    host = address if as_ip(target.strip()) else target.strip().rstrip(".").lower()
+    asked, moment = {"protocol": protocol, "method": method, "path": clean(path)}, now()
+    found, location = one_probe(protocol, address, port, host, timeout, method, quote(path.partition("#")[0], safe=PATH_SAFE))
+    facts, hop = found.get("http"), None
+    if follow_same_host_redirect is True and facts and facts["status_code"] in REDIRECTS and location:
+        hop = followed_redirect(facts, location, host, address, port, timeout, policy)
+    shown = shown_probe(address, port, found)
+    return {"target": host, "address": address, "port": port, "asked": asked, "probed_at": iso(moment), **shown, "notes": shown["notes"] + unknown_port_notes(protocol, port, found), "redirect": hop}

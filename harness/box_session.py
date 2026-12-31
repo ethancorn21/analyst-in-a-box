@@ -7,9 +7,10 @@ import threading
 from collections import OrderedDict
 from datetime import datetime, timezone
 
-from . import __version__, artex_bridge, assets, engineer, heal, probe, purple, soc, surface, sweep, watch
+from . import __version__, artex_bridge, assets, autopilot, engineer, heal, probe, purple, soc, surface, sweep, watch
 from .adapter import AdapterError, SIEMAdapter
 from .audit import sampled
+from .boundaries import SAFE_METHODS, BoundaryPolicy
 from .clock import iso, parse_duration, parse_time
 from .dossier import HARNESS_VERDICT, ActionDispatcher, EvidenceToolbox, json_block, norm_four_way, one_line
 from .gates import CHECKS, PLACEHOLDER, evaluate_gates, gates_config, not_enforced, time_fields
@@ -174,6 +175,7 @@ class AnalystBox:
         self.world, self.soc_records = WorldModel(state_dir), {name: OrderedDict() for name in SOC_KEYS}
         self.surface = surface.SurfaceGraph(state_dir, self.world.crown_jewels)
         self.ledger, self.engineering, self.sweep_document = heal.HealLedger(state_dir), {}, None
+        self.sweep_scope, self.autopilot_documents = (), {}
         self.state = watch.State(state_dir) if state_dir else None
         if self.state:
             self.restore()
@@ -189,9 +191,13 @@ class AnalystBox:
             self.attempt(ENGINEERING, self.restore_engineering)
         if os.path.exists(self.state.path(sweep.SWEEP_DOC)):
             self.attempt(sweep.SWEEP_DOC, self.restore_sweep)
+        for name in autopilot.DOCUMENTS:
+            if os.path.exists(self.state.path(name)):
+                self.attempt(name, lambda name=name: self.autopilot_documents.update({name: read_text(self.state.path(name))}))
 
     def restore_sweep(self):
         self.sweep_document = read_text(self.state.path(sweep.SWEEP_DOC))
+        self.sweep_scope = tuple(json.loads(read_text(self.state.path(sweep.SWEEP_FILE)))["scope"]["targets"])
 
     def restore_engineering(self):
         saved = json.loads(read_text(self.state.path(ENGINEERING)))
@@ -515,15 +521,27 @@ class AnalystBox:
         return {**found, "notice": UNTRUSTED}
 
     def sweep_surface(self, targets=None, authorized=False, seed_only=False, ports=None, assumed_breach=True, vantage=None, timeout=sweep.DEFAULT_TIMEOUT, max_hosts=sweep.DEFAULT_HOSTS,
-                      concurrency=sweep.DEFAULT_CONCURRENCY, crown_jewels=None):
+                      concurrency=sweep.DEFAULT_CONCURRENCY, crown_jewels=None, policy=None):
         with input_errors():
-            found = sweep.sweep_surface(targets, authorized, seed_only, ports, assumed_breach, vantage, timeout, max_hosts, concurrency, crown_jewels, self.surface, self.surface.state_dir, self.lock)
+            found = sweep.sweep_surface(targets, authorized, seed_only, ports, assumed_breach, vantage, timeout, max_hosts, concurrency, crown_jewels, self.surface, self.surface.state_dir, self.lock, policy)
         if seed_only:
             return {**found, "notice": f"{found['notice']} {UNTRUSTED}"}
         with self.lock:
-            self.sweep_document = found["markdown"]
+            self.sweep_document, self.sweep_scope = found["markdown"], tuple(found["scope"]["targets"])
             grade = self.refresh_soc_grade()
         return {**found, "soc_grade": grade, "saved_in": self.surface.state_dir or "memory only: copy the document before the server stops", "notice": UNTRUSTED}
+
+    def probe_service(self, target, port, authorized=False, authorized_targets=None, protocol=sweep.AUTO, path="/", method="GET", follow_same_host_redirect=False, timeout=sweep.PROBE_TIMEOUT):
+        with input_errors():
+            policy = BoundaryPolicy(authorized, self.sweep_scope if authorized_targets is None else authorized_targets, state_dir=self.surface.state_dir)
+            return {**sweep.probe_service(target, port, protocol, path, method, follow_same_host_redirect, timeout, policy), "notice": UNTRUSTED}
+
+    def keep_autopilot_documents(self, documents):
+        with self.lock:
+            self.autopilot_documents.update(documents)
+            if self.state:
+                for name, text in documents.items():
+                    self.attempt(name, lambda name=name, text=text: watch.replace_file(self.state.path(name), text))
 
     def surface_sweep_document(self):
         with self.lock:
@@ -536,7 +554,7 @@ class AnalystBox:
 
     def documents(self):
         return {**self.world.render_markdown(), purple.PURPLE_DOC: purple.render_purple(self.soc_records[PURPLE].values()), surface.SURFACE_DOC: self.surface.render_markdown(),
-                **({sweep.SWEEP_DOC: self.sweep_document} if self.sweep_document else {})}
+                **({sweep.SWEEP_DOC: self.sweep_document} if self.sweep_document else {}), **self.autopilot_documents}
 
     def get_world_model(self):
         with self.lock:
@@ -630,9 +648,9 @@ class AnalystBox:
             if named and any(named in value.lower() for value in getattr(self.world, field)):
                 yield f"This target is listed as {label}: its owner must agree first."
 
-    def plan_heal(self, kind, target, rationale, action_payload=None, backtest=None, evidence_refs=None, rollback=None):
+    def plan_heal(self, kind, target, rationale, action_payload=None, backtest=None, evidence_refs=None, rollback=None, drafted_by=None):
         with input_errors(), self.lock:
-            holds, warnings = [], []
+            holds, warnings = [f"The {drafted_by} drafted this change on its own: a person must approve it."] if drafted_by else [], []
             if kind == heal.CONTAIN:
                 if not self.confirmed_by_triage(evidence_refs):
                     warnings.append("No escalate_tp decision is recorded in this box for the cited evidence: the threat is the caller's claim.")
@@ -858,7 +876,7 @@ ENGINEER_MODES = {"audit": "audit_rules", "validate": "validate_rule", "tune": "
 ASSET_FIELDS = {
     "id": text("Your own id for it, used by parent_id and edges."), "kind": text(f"{', '.join(surface.NODE_KINDS)}."), "value": text("Its exact host name, address, URL or account."),
     "parent_id": text("The asset that holds it."), "exposed": flag("True when it can be reached from the internet."), "crown_jewel": flag("True when losing it would hurt most."),
-    "monitored": flag("True only when its logs are confirmed in the SIEM."), "listen": text("Listening address, such as 0.0.0.0:443."), "metadata": open_object("Other facts. Never a secret.")}
+    "owner": text("Who owns it: a person or a team."), "monitored": flag("True only when its logs are confirmed in the SIEM."), "listen": text("Listening address, such as 0.0.0.0:443."), "metadata": open_object("Other facts. Never a secret.")}
 ASSETS = {"type": "array", "description": "Hosts, addresses, services, apps, accounts and other assets.", "items": {"type": "object", "properties": ASSET_FIELDS, "additionalProperties": True}}
 EDGES = {"type": "array", "description": "What can reach or use what.", "items": {"type": "object", "additionalProperties": True, "properties": {
     "src": text("Asset id or value."), "dst": text("Asset id or value."), "kind": text(f"{', '.join(surface.EDGE_KINDS)}."), "monitored": flag("True only when this traffic is confirmed in the SIEM."),
@@ -876,6 +894,13 @@ SWEEP_FIELDS = {
     "max_hosts": {"type": "integer", "description": f"Most addresses in one sweep. Default {sweep.DEFAULT_HOSTS}, at most {sweep.HOST_CEILING}."},
     "concurrency": {"type": "integer", "description": f"Connections at once. Default {sweep.DEFAULT_CONCURRENCY}, at most {sweep.CONCURRENCY_CEILING}."},
     "crown_jewels": text_items("Exact names or addresses that matter most, as the operator stated them.")}
+PROBE_FIELDS = {
+    "target": text("One exact IP address or host name inside the authorized scope."), "port": {"type": "integer", "description": "One TCP port (UDP and TCP for dns)."},
+    "authorized": flag("True only after the operator said that they own this target or may assess it. Never your own decision."),
+    "authorized_targets": text_items("The exact IP addresses, host names or CIDRs that the operator confirmed. Default: the scope of the last sweep."),
+    "protocol": {"type": "string", "enum": list(sweep.PROTOCOLS), "description": "auto (default) picks by port. banner only listens."}, "path": text("For http and https: the page to read. Default /."),
+    "method": {"type": "string", "enum": list(SAFE_METHODS), "description": "Default GET."}, "follow_same_host_redirect": flag("Follow one redirect, only to the same host. A redirect to another host is refused."),
+    "timeout": {"type": "number", "description": f"Seconds to wait for each answer, 0.1 to 5. Default {sweep.PROBE_TIMEOUT}."}}
 OPT_IN = flag("True only after the operator said yes to the ARTEX purple loop. It never starts a scan or a retest.")
 
 
@@ -988,6 +1013,8 @@ OPERATIONS = {operation.name: operation for operation in (
                "evidence_by_finding": EVIDENCE_BY_FINDING, "alerts": ALERTS, "decisions": DECISIONS, "opt_in": OPT_IN}, (), lambda box, **given: box.import_artex_purple(**given), False),
     Operation("sweep_surface", "Find live hosts, open services and weak settings inside a scope the operator authorized, and the live hosts that no log covers. One read-only probe per service: never a sign-in, a guess or an exploit. "
               "Refuses unless authorized is true.", SWEEP_FIELDS, (), lambda box, **given: box.sweep_surface(**given), False),
+    Operation("probe_service", "Take one closer read-only look at one service inside the authorized scope: one page and its headers, certificate and clock, an SSH or DNS profile, or a passive banner. "
+              "Never a sign-in, a request body or a write. Refuses without a packet when anything is out of bounds.", PROBE_FIELDS, ("target", "port"), lambda box, **given: box.probe_service(**given), False),
     Operation("auto_triage", "Let the box's own model investigate and decide one alert end to end.", {"alert": ALERT, "alert_id": ALERT_ID}, (),
               lambda box, **given: box.auto_triage(**given), False),
 )}

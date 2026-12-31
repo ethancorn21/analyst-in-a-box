@@ -195,5 +195,12 @@ systemctl is-active auditd rsyslog systemd-journal-upload fail2ban
   python3 -m harness soc sweep --targets 198.51.100.0/24 --authorize-scope --crown-jewels 198.51.100.30
   ```
 
-  It needs no credential and tries none. Per open service it sends one kind of read-only probe: a `GET /` (repeated over TLS if the port asks for it), a TLS or SSH greeting, a Redis `PING` or three DNS questions. On ports it does not know it only listens. An empty `/24` takes about 4 minutes with the defaults; `--concurrency 64 --timeout 0.5` takes about 1.
+  It needs no credential and tries none. Per open service it sends one kind of read-only probe: a `GET /` (repeated over TLS if the port asks for it), a TLS or SSH greeting, a Redis `PING` or three DNS questions. On ports it does not know it only listens. The next sweep lists what is new, gone or changed. To read one service more closely, or to let a model do so inside software-enforced limits:
+
+  ```bash
+  python3 -m harness soc probe --target 198.51.100.20 --port 8081 --protocol http --path /dashboard/ --authorize-scope
+  python3 -m harness soc autopilot --targets 198.51.100.0/24 --authorize-scope --model <profile> --local-logs /var/log/auth.log
+  ```
+
+  On an unknown port, `soc probe` without `--protocol` listens and then asks only `HEAD /`. With `--local-logs`, matching log lines go to that model: name only files it may see. An empty `/24` takes about 4 minutes with the defaults; `--concurrency 64 --timeout 0.5` takes about 1.
 - **With the software:** `python3 -m harness soc discover --signals journalctl /var/log/auth.log --os-groups $(id -nG)`, plus `--sudo-nopasswd` if `sudo -n -l` showed `NOPASSWD`. Name only what you could really read, because it counts as read access.

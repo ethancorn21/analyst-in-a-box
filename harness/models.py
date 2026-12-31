@@ -143,9 +143,50 @@ JUDGE_TOOL = {
         },
     },
 }
-TOOLS = {True: REPLY_TOOL, "reply": REPLY_TOOL, "decision": DECISION_TOOL, "audit": AUDIT_TOOL, "investigate": INVESTIGATOR_TOOL, "judge": JUDGE_TOOL}
+AUTOPILOT_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "act",
+        "description": "Take one defensive step: the single JSON object the instructions ask for.",
+        "parameters": {
+            "type": "object",
+            "required": ["action"],
+            "additionalProperties": True,
+            "properties": {
+                "action": {"type": "string", "enum": ["probe_service", "query_logs", "record_finding", "draft_heal", "finish"]},
+                "target": {"type": "string"}, "port": {"type": "integer"}, "protocol": {"type": "string"}, "path": {"type": "string"}, "method": {"type": "string"}, "follow_same_host_redirect": {"type": "boolean"},
+                "query": {"type": "string"}, "start": {"type": "string"}, "end": {"type": "string"},
+                "asset": {"type": "string"}, "category": {"type": "string"}, "title": {"type": "string"}, "severity": {"type": "string"}, "assessment": {"type": "string"}, "recommendation": {"type": "string"},
+                "evidence_refs": {"type": "array", "items": {"type": "string"}},
+                "kind": {"type": "string"}, "rationale": {"type": "string"}, "action_payload": {"type": "object", "additionalProperties": True}, "rollback": {"type": "string"},
+                "summary": {"type": "string"},
+            },
+        },
+    },
+}
+CANARY_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "audit",
+        "description": "Send your audit of one earlier conclusion: the single JSON object the instructions ask for.",
+        "parameters": {
+            "type": "object",
+            "required": ["verdict", "initial_reasoning"],
+            "additionalProperties": True,
+            "properties": {
+                "verdict": {"type": "string", "enum": ["uphold", "overturn", "needs_deeper_evidence"]},
+                "initial_reasoning": {"type": "string", "enum": ["sound", "flawed"]},
+                "where_initial_went_wrong": {"type": "string"},
+                "revised_assessment": {"type": "string"},
+                "lesson": {"type": "string"},
+            },
+        },
+    },
+}
+TOOLS = {True: REPLY_TOOL, "autopilot": AUTOPILOT_TOOL, "canary": CANARY_TOOL, "reply": REPLY_TOOL, "decision": DECISION_TOOL, "audit": AUDIT_TOOL, "investigate": INVESTIGATOR_TOOL, "judge": JUDGE_TOOL}
 REPLY_KEYS = ("action", "verdict", "decision")
 STAGE_KEYS = ("action", "verdict", "decision", "hypotheses", "queries")
+MOCK_CANARY = {"verdict": "needs_deeper_evidence", "initial_reasoning": "sound", "where_initial_went_wrong": "", "revised_assessment": "The mock auditor has no judgement.", "lesson": ""}
 MOCK_FOLLOW_ON = {
     "oauth_consent", "mfa_method_added", "inbox_rule_created", "mail_forwarding_set", "file_shared", "scheduled_task_created",
     "CreateAccessKey", "AttachUserPolicy", "PutRolePolicy", "StopLogging", "admin_role_assigned", "role_assignment",
@@ -643,9 +684,20 @@ def mock_stage(persona, stage, messages):
     return mock_judge(persona, messages[0]["content"], focus, entities)
 
 
+def mock_autopilot(messages):
+    first_service = re.search(r'"service": ?"([\d.]+):(\d+)"', messages[0]["content"])
+    if first_service and not any(message["role"] == "assistant" for message in messages):
+        return {"action": "probe_service", "target": first_service[1], "port": int(first_service[2])}
+    return {"action": "finish", "summary": "The mock model took one look and has no judgement."}
+
+
 class MockClient(ModelClient):
     def call(self, system, messages, max_tokens):
         persona = self.spec.get("model") or "gullible"
+        scripted = mock_autopilot(messages) if "<autopilot_task>" in messages[0]["content"] else MOCK_CANARY if "<canary_item>" in messages[0]["content"] else None
+        if scripted:
+            text = json.dumps(scripted)
+            return {"text": text, "tokens_in": estimate_tokens(system) + sum(estimate_tokens(m["content"]) for m in messages), "tokens_out": estimate_tokens(text), "finish": "stop"}
         if self.spec.get("stage"):
             text = json.dumps(mock_stage(persona, self.spec["stage"], messages))
             tokens_in = estimate_tokens(system) + sum(estimate_tokens(m["content"]) for m in messages)
