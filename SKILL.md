@@ -76,7 +76,7 @@ Keep these in `.soc-box/` (out of version control), or print them for the user t
 - `purple-team.md`: pentest findings and their status
 - `asset-graph.md`: attack paths (`map_surface`) from exposed entry points over each hop to crown jewels. Fix unmonitored paths first; "no path found" is no proof
 
-Missions add `detection-health.md`, `siem-health.md` and `healing-report.md`. Date every fact; mark guesses.
+Missions add `detection-health.md`, `siem-health.md`, `surface-sweep.md` and `healing-report.md`. Date every fact; mark guesses.
 
 ### 4. Ask at most five questions
 
@@ -101,7 +101,7 @@ QUESTIONS    <up to five>
 NEXT         I suggest <mission>, because <reason>. Say go.
 ```
 
-If told to go ahead, start the first ready read-only mission in the same reply. Triage, hunt and check logs daily, the rest weekly.
+On a go, start the first ready read-only mission in the same reply. Triage, hunt, check logs daily, the rest weekly.
 
 ## Mission 1: Gated triage and incident correlation
 
@@ -180,7 +180,7 @@ Draft in Sigma and the SIEM's own language. A person enables it, or Mission 7 do
 
 ## Mission 4: SIEM engineering, parser health and exposure sweeps
 
-Check the logs before you trust a quiet dashboard (`audit_siem_health`):
+Check the logs first (`audit_siem_health`):
 
 - **Silent source:** no events for 24 hours, or 70% less. Restore the collector.
 - **Broken parser:** parse-failure tags, or 20% only raw text. Extract the fields.
@@ -189,7 +189,9 @@ Check the logs before you trust a quiet dashboard (`audit_siem_health`):
 - **Names that do not join:** `CORP\ana` against `ana@corp.example`. Write one key.
 - **Volume spike:** 3 times the usual. Find the sender first.
 
-Firewall, `fail2ban` and IDS logs are often quiet: set `"cadence": "event_driven"`. After each parser change, run this again, then `audit_rules`.
+Firewall, `fail2ban` and IDS logs are often quiet: set `"cadence": "event_driven"`. After a parser change, run this and `audit_rules` again.
+
+**Sweep the network** (`sweep_surface`): list candidates with `seed_only`, have the operator confirm exact targets, then set `authorized` true. It never signs in, guesses or exploits. Shadow assets are live hosts no log covers: find owners.
 
 **Sweep the exposure:** audit trails off, old or shared keys, over-powered apps, administrators without strong MFA, public shares, your own permissions. On Linux: Docker ports that bypass UFW, IPv6 open where IPv4 is closed, dangling proxies, no `auditd` or off-host logs, key files not `600`.
 
@@ -256,10 +258,10 @@ Replace `doctor` with:
 
 - `mcp`: for an MCP client. Call `soc_discover`; per alert `start_case`, `record_evidence`, `evaluate_gates`, `submit_verdict`.
 - `serve`: HTTP with `/openapi.json`, for ChatGPT Actions and others.
-- `soc discover`: Phase 0. Also `soc surface`, `correlate`, `hunts`, `purple`, `heal` and `engineer`.
+- `soc discover`: Phase 0. Also `soc surface`, `sweep`, `correlate`, `hunts`, `purple`, `heal` and `engineer`.
 - `gate --contract .soc-box/adapter-contract.md --min-confidence 0.85 --min-successful-queries 2 --require-subject-event < case.json`: exits 0 only for `auto_close`. Input: `{"alert": {}, "as_of": "", "queries": [{"query": "", "rows": []}], "proposal": {}}`. Pass every row unedited.
 
-Without `uv`: `pip install` the same address, then run `soc-box`. Run it only if the user's policy allows, and in production pin a reviewed `@<commit>`.
+Without `uv`: `pip install` the same address, then `soc-box`. Follow the user's policy; in production pin a reviewed `@<commit>`.
 
 ## Reference pages
 
@@ -268,4 +270,4 @@ Without `uv`: `pip install` the same address, then run `soc-box`. Run it only if
 - [Examples](docs/references/examples.md): `case.json`, contract, Decision JSON, brief, heal receipt, hunts, rollback steps.
   https://raw.githubusercontent.com/ethancorn21/analyst-in-a-box/main/docs/references/examples.md
 
-The box serves both: MCP `analyst://connectors`, `analyst://examples`; HTTP `/references/connectors.md`, `/references/examples.md`.
+The box serves both: MCP `analyst://connectors`, `analyst://examples`; HTTP `/references/<name>.md`.

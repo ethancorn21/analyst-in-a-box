@@ -25,6 +25,7 @@ RESOURCES = {
     "analyst://coverage-map": ("Coverage map", "What is connected, which missions can run, and the known blind spots.", lambda box: box.get_world_model()["documents"]["coverage-map.md"]),
     "analyst://purple-team": ("Purple team", "Pentest findings checked against logs, alerts and triage.", lambda box: box.purple_summary()["markdown"]),
     "analyst://asset-graph": ("Asset graph", "Exposed entry points, attack paths to crown jewels, and the hops that nobody would see.", lambda box: box.map_surface()["markdown"]),
+    "analyst://surface-sweep": ("Surface sweep", "The last authorized sweep: live services, weak settings, and hosts that no log covers.", lambda box: box.surface_sweep_document()),
     "analyst://healing-report": ("Healing report", "Every planned change to the defenses, its proof, its status and how to undo it.", lambda box: box.heal_summary()["markdown"]),
     "analyst://detection-health": ("Detection health", "The last audit of every detection rule: grades, noise, broken fields and what to fix first.", lambda box: box.engineering_document("detection")),
     "analyst://siem-health": ("SIEM health", "The last audit of the log pipeline: silent sources, parsers, renamed fields, time and account formats.", lambda box: box.engineering_document("siem")),

@@ -1544,15 +1544,16 @@ PILLAR_TITLES = dict(zip(PILLARS, ("Access and coverage", "Detection engineering
 POSTURE_SCORES = {"least_privilege": 100, "incomplete": 75, "over_provisioned": 50}
 
 
-def access_pillar(world):
+def access_pillar(world, shadow_assets=0):
     world = world.to_dict() if hasattr(world, "to_dict") else world or {}
     world = world.get("world") if isinstance(world.get("world"), dict) else world
     posture = (world.get("permission_audit") or {}).get("posture")
     detected, connected, spots = world.get("detected_stack") or [], world.get("connected_stack") or [], world.get("blind_spots") or []
     if posture not in POSTURE_SCORES or not (detected or connected or world.get("discovered_at")):
-        return None, "run soc_discover first"
-    score = max(0, POSTURE_SCORES[posture] - min(30, 5 * len(spots)))
-    return (min(score, 50) if not connected else score), f"permissions {posture.replace('_', ' ')}, {len(connected)} of {len(detected)} platform(s) connected, {len(spots)} blind spot(s)"
+        return None, "run soc_discover first" + (f"; {shadow_assets} live host(s) without confirmed logs" if shadow_assets else "")
+    score = max(0, POSTURE_SCORES[posture] - min(30, 5 * (len(spots) + shadow_assets)))
+    unseen = f", {shadow_assets} live host(s) without confirmed logs" if shadow_assets else ""
+    return (min(score, 50) if not connected else score), f"permissions {posture.replace('_', ' ')}, {len(connected)} of {len(detected)} platform(s) connected, {len(spots)} blind spot(s){unseen}"
 
 
 def report_pillar(report, missing):
@@ -1592,8 +1593,8 @@ def triage_pillar(stats):
     return (score, f"{note}, {audited} close(s) audited and upheld") if audited else (min(score, UNTESTED_CAP), f"{note}; no close was audited, so accuracy is not measured")
 
 
-def soc_grade(world=None, detection_audit=None, siem_health=None, purple_summary=None, heal_summary=None, triage_stats=None):
-    found = (access_pillar(world), report_pillar(detection_audit, "run audit_rules"), report_pillar(siem_health, "run audit_siem_health"), validation_pillar(purple_summary, heal_summary), triage_pillar(triage_stats))
+def soc_grade(world=None, detection_audit=None, siem_health=None, purple_summary=None, heal_summary=None, triage_stats=None, shadow_assets=0):
+    found = (access_pillar(world, shadow_assets), report_pillar(detection_audit, "run audit_rules"), report_pillar(siem_health, "run audit_siem_health"), validation_pillar(purple_summary, heal_summary), triage_pillar(triage_stats))
     pillars = [{"pillar": name, "title": PILLAR_TITLES[name], "grade": None if score is None else grade_of(score), "score": None if score is None else round(float(score), 1), "note": note}
                for name, (score, note) in zip(PILLARS, found)]
     scores = [item["score"] for item in pillars if item["score"] is not None]

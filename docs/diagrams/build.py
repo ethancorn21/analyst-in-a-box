@@ -220,7 +220,7 @@ TIERS = (
     ("ways to connect", (("mcp_server", "for agents", "with MCP"), ("http_server", "for agents", "with HTTP"))),
     ("the box", (("box_session", "one case, start", "to decision"),)),
     ("SOC engineering", (("engineer", "grades rules", "and log health"), ("artex_bridge", "imports ARTEX", "test results"))),
-    ("check and heal", (("purple", "pentest findings", "against logs"), ("heal", "proves a fix,", "keeps the undo"))),
+    ("check and heal", (("purple", "pentest findings", "against logs"), ("heal", "proves a fix,", "keeps the undo"), ("sweep", "live services", "without logs"))),
     ("SOC missions", (("soc", "incidents, hunts,", "rules, plans"), ("surface", "attack paths to", "what matters"))),
     ("world model", (("world", "your tools and", "what they allow"),)),
     ("ways to run", (("staged", "investigator", "and judge"), ("watch", "polls around", "the clock"), ("mutate", "makes new", "test alerts"))),

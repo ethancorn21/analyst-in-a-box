@@ -56,6 +56,10 @@ text{fill:var(--fg);font-size:12.5px}
 <text text-anchor="middle" font-weight="600" x="314" y="414.5">heal</text>
 <text text-anchor="middle" x="314" y="430.5">proves a fix,</text>
 <text text-anchor="middle" x="314" y="446.5">keeps the undo</text>
+<polygon class="node" points="380.0,396.0 500.0,396.0 500.0,456.0 380.0,456.0"/>
+<text text-anchor="middle" font-weight="600" x="440" y="414.5">sweep</text>
+<text text-anchor="middle" x="440" y="430.5">live services</text>
+<text text-anchor="middle" x="440" y="446.5">without logs</text>
 <text class="note" text-anchor="start" x="30" y="504">SOC missions</text>
 <polygon class="node" points="128.0,470.0 248.0,470.0 248.0,530.0 128.0,530.0"/>
 <text text-anchor="middle" font-weight="600" x="188" y="488.5">soc</text>

@@ -9,7 +9,7 @@ import sys
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
-from . import __version__, artex_bridge, assets, audit, doctor, heal, mutate, probe, purple, scorer, surface, watch
+from . import __version__, artex_bridge, assets, audit, doctor, engineer, heal, mutate, probe, purple, scorer, surface, sweep, watch
 from .adapter import AdapterError, load_adapter
 from .box_session import MIN_CONFIDENCE, OPERATIONS, AnalystBox, gate_payload
 from .clock import iso, parse_duration, parse_time
@@ -893,6 +893,44 @@ def cmd_soc_surface(args):
     return print_result(args, {**found, "log_products": products, "artex_assets_skipped": left_out}, lines)
 
 
+def split_words(values):
+    return [word for value in values or [] for word in value.split(",") if word]
+
+
+def seed_lines(found):
+    lines = [f"Sweep host: {found['vantage_host']} ({', '.join(found['vantage_ips']) or 'no address found'})"]
+    for title, name in (("Candidate networks", "candidate_cidrs"), ("Candidate hosts", "candidate_hosts"), ("Name servers", "nameservers")):
+        lines += ["", f"{title}:"] + ([f"  {value}" for value in found[name]] or ["  none"])
+    return lines + ["", f"note: {found['notice']}"]
+
+
+def sweep_lines(found, folder):
+    counts = found["finding_counts"]
+    lines = [f"{len(found['live_hosts'])} live host(s) of {found['hosts_scanned']} address(es), {found['shadow_host_count']} without confirmed logs, in {found['seconds']:g} s",
+             f"Findings: {', '.join(f'{count} {name}' for name, count in counts.items())}"]
+    lines += [f"  [{item['severity']}] {item['category']} at {item['asset']}: {item['evidence']}" for item in found["findings"]]
+    lines += ["", "Shadow hosts (live, no confirmed logs):"] + ([f"  {item['label']}: {', '.join(item['services'])}" for item in found["shadow_assets"] if item["kind"] == "ip"] or ["  none"])
+    lines += ["", *surface_lines(found["surface"]), *(f"note: {note}" for note in found["notes"]), "", f"{len(found['recommended_heals'])} heal(s) drafted, nothing was changed. SOC grade: {found['soc_grade']['grade'] or 'not measured yet'}"]
+    return lines + [f"Written to {os.path.join(folder, sweep.SWEEP_DOC)}, {surface.SURFACE_DOC} and {engineer.GRADE_DOC}"]
+
+
+def cmd_soc_sweep(args):
+    if args.seed:
+        found = AnalystBox(note=note).sweep_surface(seed_only=True)
+        return print_result(args, found, seed_lines(found))
+    targets, ports = split_words(args.targets), split_words(args.ports)
+    if not targets or not args.authorize_scope:
+        raise UsageError("pass --seed to list candidate scopes, or --targets with --authorize-scope once the operator confirmed that scope. No packet was sent")
+    if not all(port.isdigit() for port in ports):
+        raise UsageError("--ports takes whole numbers, such as 22,80,443")
+    given = {"ports": [int(port) for port in ports] or None, "assumed_breach": args.assumed_breach, "timeout": args.timeout, "max_hosts": args.max_hosts, "concurrency": args.concurrency, "crown_jewels": args.crown_jewels}
+    sweep.plan_sweep(targets, True, *(given[name] for name in ("ports", "timeout", "max_hosts", "concurrency")))
+    with soc_box(args.state_dir or SOC_DIR) as box:
+        found = box.sweep_surface(targets, True, **given)
+        folder = box.world.state_dir
+    return print_result(args, found, sweep_lines(found, folder))
+
+
 def artex_lines(found):
     lines = ["ARTEX purple loop (opted in):"] + [f"  {item['finding_id']} [{item['status']}] {item['title']}" for item in found["assessments"]]
     lines += [f"  {item['finding_id']} [skipped] {item['reason']}" for item in found["skipped"]] + ["", "Recommended heals (drafts, nothing was changed):"]
@@ -1366,7 +1404,7 @@ def build_parser():
     p.add_argument("--json", action="store_true", help="print the full report as JSON")
     p.set_defaults(func=cmd_doctor)
 
-    actions = sub.add_parser("soc", help="run the proactive SOC jobs: discover, surface, correlate, hunts, purple, heal, engineer").add_subparsers(dest="soc_action", required=True)
+    actions = sub.add_parser("soc", help="run the proactive SOC jobs: discover, surface, sweep, correlate, hunts, purple, heal, engineer").add_subparsers(dest="soc_action", required=True)
 
     def soc_action(name, func, help_text, state_help):
         p = actions.add_parser(name, help=help_text)
@@ -1390,6 +1428,17 @@ def build_parser():
     p.add_argument("--artex-assets", help="JSON answer of ARTEX GET /api/assets")
     p.add_argument("--crown-jewels", nargs="*", help="exact names of the systems and accounts that matter most; those in the world model count too")
     p.add_argument("--contract", help="default config/adapter_contract.md, then .soc-box/adapter-contract.md, when one exists")
+
+    p = soc_action("sweep", cmd_soc_sweep, "find live hosts, weak settings and hosts without logs in a scope you are authorized to assess; read-only; exit 2 without --seed, or --targets with --authorize-scope", writes)
+    p.add_argument("--seed", action="store_true", help="list candidate scopes from this machine's routes, neighbors and resolvers; sends nothing and saves nothing")
+    p.add_argument("--targets", nargs="*", help="IP addresses, host names or CIDRs, separated by spaces or commas")
+    p.add_argument("--authorize-scope", action="store_true", help="the operator owns these targets or may assess them")
+    p.add_argument("--ports", nargs="*", help=f"TCP ports, separated by spaces or commas; at most {sweep.PORT_CEILING} (default {len(sweep.DEFAULT_PORTS)} common ones)")
+    p.add_argument("--assumed-breach", action=argparse.BooleanOptionalAction, default=True, help="also map attack paths that start at this machine (default on)")
+    p.add_argument("--timeout", type=float, default=sweep.DEFAULT_TIMEOUT, help=f"seconds to wait for each answer, 0.1 to 5 (default {sweep.DEFAULT_TIMEOUT})")
+    p.add_argument("--max-hosts", type=int, default=sweep.DEFAULT_HOSTS, help=f"most addresses in one sweep (default {sweep.DEFAULT_HOSTS}, at most {sweep.HOST_CEILING})")
+    p.add_argument("--concurrency", type=int, default=sweep.DEFAULT_CONCURRENCY, help=f"connections at once (default {sweep.DEFAULT_CONCURRENCY}, at most {sweep.CONCURRENCY_CEILING})")
+    p.add_argument("--crown-jewels", nargs="*", help="exact names or addresses that matter most; those in the world model count too")
 
     p = soc_action("correlate", cmd_soc_correlate, "group related alerts into incidents", reads)
     p.add_argument("--alerts", required=True, help="JSON or JSONL alerts, or - for stdin")

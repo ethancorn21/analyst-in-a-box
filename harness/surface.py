@@ -515,10 +515,25 @@ class SurfaceGraph:
         if service:
             self.add_edge(host, service, "hosts", True, "listens on every address", "siem")
 
+    def node_at(self, value, kind):
+        return self.nodes.get(f"{GROUPS[kind]}:{canonical(kind, value)}")
+
+    def link(self, src, dst, kind, evidence, source):
+        return self.add_edge(src, dst, kind, evidence=evidence, source=source) if src and dst else None
+
+    def forget(self, node_ids):
+        gone = set(node_ids)
+        self.nodes = {node_id: node for node_id, node in self.nodes.items() if node_id not in gone}
+        self.edges = {key: edge for key, edge in self.edges.items() if not gone & {edge["src"], edge["dst"]}}
+        self.aliases = {name: target for name, target in self.aliases.items() if target not in gone}
+
+    def note_finding(self, node_id, finding):
+        self.nodes[node_id]["findings"][f"{finding['source']}:{finding['finding_id']}"] = {name: one_line(finding.get(name) or "", NOTE_CHARS) for name in ("finding_id", "source", "title", "severity", "status", "time_basis")}
+
     def record_finding(self, values, finding, visible=None):
         touched = list({node["id"]: node for value in values for node in self.find_loosely(value)}.values())
         for node in touched:
-            node["findings"][f"{finding['source']}:{finding['finding_id']}"] = {name: one_line(finding.get(name) or "", NOTE_CHARS) for name in ("finding_id", "source", "title", "severity", "status", "time_basis")}
+            self.note_finding(node["id"], finding)
             node["monitored"] = node["monitored"] or visible is True
         return [node["id"] for node in touched]
 
@@ -573,7 +588,13 @@ class SurfaceGraph:
         unseen = list(dict.fromkeys(([] if entry_seen else [entry]) + [step["dst"] for step in blind]))
         return {"entry": entry, "crown_jewel": target, "nodes": ids, "labels": [self.nodes[node_id]["label"] for node_id in ids], "hops": len(steps), "monitored_hops": watched, "unmonitored_hops": len(blind),
                 "visibility_pct": visibility(watched, len(steps), entry_seen), "entry_monitored": entry_seen, "steps": steps, "blind_hops": blind,
-                "recommended": [self.logging_fix(node_id) for node_id in unseen] + [f"Harden: close or restrict the exposure of {self.nodes[entry]['label']}, or put it behind strong sign-in."]}
+                "recommended": [self.logging_fix(node_id) for node_id in unseen] + [self.hardening_fix(self.nodes[entry])]}
+
+    @staticmethod
+    def hardening_fix(entry):
+        if entry["metadata"].get("vantage"):
+            return f"Harden: limit what {entry['label']} can reach, with segmentation or a host firewall."
+        return f"Harden: close or restrict the exposure of {entry['label']}, or put it behind strong sign-in."
 
     def why_blind(self, node):
         proven = self.unlogged_steps(node)
@@ -583,9 +604,15 @@ class SurfaceGraph:
         node = self.nodes[node_id]
         return f"{LOG_FIX[node['kind']].replace('{label}', node['label'])}."
 
-    def analyze(self, crown_jewels=None):
+    def assumed_entries(self):
+        vantages = {node["id"] for node in self.nodes.values() if node["metadata"].get("vantage")}
+        covered = {edge["dst"] for edge in self.edges.values() if edge["src"] in vantages}
+        return vantages | {node["id"] for node in self.nodes.values() if node["findings"] and node["kind"] not in ("principal", "role") and node["id"] not in covered}
+
+    def analyze(self, crown_jewels=None, assumed_breach=False):
         crowns, unmapped = self.crowned(self.crown_names_with(crown_jewels))
-        entries, links = sorted(node["id"] for node in self.nodes.values() if node["exposed"]), self.links()
+        exposed, links = {node["id"] for node in self.nodes.values() if node["exposed"]}, self.links()
+        entries = sorted(exposed | (self.assumed_entries() - set(crowns) if assumed_breach else set()))
         seen = {pair: not self.unlogged_steps(self.nodes[pair[1]]) and (self.nodes[pair[1]]["monitored"] or any(edge["monitored"] for edge, _ in found)) for pair, found in links.items()}
         before = {}
         for src, dst in sorted(links):
@@ -599,7 +626,7 @@ class SurfaceGraph:
                 ranked += reached
         ranked.sort()
         studied = [self.describe_path(entry, crown, routes_by_crown[crown], links, seen) for _, _, entry, crown in ranked[:STUDIED_PATHS]]
-        return {"nodes_total": len(self.nodes), "edges_total": len(self.edges), "exposed_count": len(entries), "crown_jewel_count": len(crowns), "reachable_crown_jewels": len(routes_by_crown),
+        return {"nodes_total": len(self.nodes), "edges_total": len(self.edges), "exposed_count": len(exposed), "crown_jewel_count": len(crowns), "reachable_crown_jewels": len(routes_by_crown),
                 "unmonitored_nodes": sum(not self.sees(node) for node in self.nodes.values()), "attack_paths_total": len(ranked), "attack_paths": studied[:SHOWN_PATHS],
                 "priority_blind_spots": self.blind_spots(studied), "entry_points": [self.brief(node_id) for node_id in entries[:STUDIED_PATHS]], "crown_jewels": [self.brief(node_id) for node_id in crowns[:STUDIED_PATHS]],
                 "crown_jewels_not_mapped": unmapped, "notes": self.notes(entries, crowns, ranked, unmapped)}

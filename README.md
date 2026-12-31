@@ -124,6 +124,8 @@ python3 -m harness soc correlate --alerts alerts.jsonl
 python3 -m harness soc hunts --contract config/adapter_contract.md
 python3 -m harness soc purple --findings findings.json --alerts alerts.jsonl --decisions decisions.jsonl
 python3 -m harness soc surface --events events.jsonl --assets assets.json --crown-jewels db-pay-01.corp.example
+python3 -m harness soc sweep --seed
+python3 -m harness soc sweep --targets 198.51.100.0/24 --authorize-scope --crown-jewels 198.51.100.30
 python3 -m harness soc purple --artex-export artex.json --adapter splunk --opt-in-purple
 python3 -m harness soc heal --backtest backtest.json --plan plan.json
 python3 -m harness soc engineer --rules rules.json --alerts alerts.jsonl --events events.jsonl --sources sources.json --siem-health
@@ -141,7 +143,18 @@ flowchart LR
 
 It knows only the assets, edges and log rows you gave it, so "no path found" does not mean that none exists. A name counts as watched once it appears in a SIEM row, which shows that some log names it, not that every step there is logged. **The ARTEX loop is off by default.** It imports results of a finished, authorized test after you opt in, and never starts a scan or a retest.
 
-`discover`, `surface`, `purple`, `heal` and `engineer` keep their documents in `.soc-box/`, which git ignores. Add `--tools tools.json` (an MCP `tools/list` result) so `discover` can audit the tools your agent holds. On a Linux host with no SIEM, run `soc discover --signals journalctl /var/log/auth.log --os-groups $(id -nG)`, naming only the logs you can read.
+**The surface sweep** (`surface-sweep.md`) answers "what is on this network that we do not log?". `--seed` lists candidate networks from this machine's own routes and neighbors and sends nothing. A sweep runs only with exact targets and `--authorize-scope`; otherwise it exits 2 without a packet. It then checks up to 64 ports per host and reads what each service offers: HTTP headers, TLS certificates, SSH algorithms, DNS recursion. It never signs in, guesses a password, looks for hidden pages or exploits anything.
+
+| It reports | Example |
+|---|---|
+| Weak settings | a router login over plain HTTP, SSH that still offers `diffie-hellman-group1-sha1` |
+| Shadow assets | `198.51.100.20` answers on the network, but no log names it |
+| Attack paths from inside | sweep host -> `198.51.100.30:5432` -> crown jewel `198.51.100.30` |
+| Drafted fixes | hardening and logging changes that still go through `plan_heal` |
+
+Silence is not proof of absence: a firewall may drop the probes, and only the listed ports are tried.
+
+`discover`, `surface`, `sweep`, `purple`, `heal` and `engineer` keep their documents in `.soc-box/`, which git ignores. Add `--tools tools.json` (an MCP `tools/list` result) so `discover` can audit the tools your agent holds. On a Linux host with no SIEM, run `soc discover --signals journalctl /var/log/auth.log --os-groups $(id -nG)`, naming only the logs you can read.
 
 ## How one alert is decided
 
@@ -200,6 +213,7 @@ If your client ignores `cwd`, set `"env": {"PYTHONPATH": "/path/to/analyst-in-a-
 | `correlate_incidents`, `plan_hunts`, `record_hunt` | group alerts into incidents; plan hunts and record what they found |
 | `assess_purple_finding`, `purple_summary` | score pentest findings and list the open gaps |
 | `map_surface` | map exposed entry points, the hops an attacker could take to a crown jewel, and the hops nobody would see |
+| `sweep_surface` | sweep a scope the operator authorized for live hosts, weak settings and hosts that no log covers; `seed_only` lists candidate scopes without a packet |
 | `discover_log_products` | find products that show up in the logs but are not connected, and what to ask the operator for |
 | `import_artex_purple` | opt-in: check a finished ARTEX pentest against the logs and draft the heals |
 | `draft_detection`, `draft_response_plan` | record a read-only rule draft; draft containment that a person must approve |
@@ -215,9 +229,9 @@ python3 -m harness serve
 curl -s http://127.0.0.1:8787/openapi.json
 ```
 
-Prompts (`soc-onboard`, `proactive-hunt`, `purple-team-loop`, `purple-artex-loop`, `self-heal-loop`, `green-beret-standup`, `triage-alert`, `bootstrap-siem`) and resources (`analyst://skill`, `analyst://connectors`, `analyst://examples`, `analyst://world-model`, `analyst://coverage-map`, `analyst://purple-team`, `analyst://asset-graph`, `analyst://healing-report`, `analyst://detection-health`, `analyst://siem-health`) come with the MCP server.
+Prompts (`soc-onboard`, `proactive-hunt`, `purple-team-loop`, `purple-artex-loop`, `self-heal-loop`, `green-beret-standup`, `triage-alert`, `bootstrap-siem`) and resources (`analyst://skill`, `analyst://connectors`, `analyst://examples`, `analyst://world-model`, `analyst://coverage-map`, `analyst://purple-team`, `analyst://asset-graph`, `analyst://surface-sweep`, `analyst://healing-report`, `analyst://detection-health`, `analyst://siem-health`) come with the MCP server.
 
-Amazon Quick, ChatGPT Actions, Copilot and similar tools import `/openapi.json` (OpenAPI 3.1, 30 operations, which is as many as some importers accept; `GET /SKILL.md`, `GET /references/connectors.md`, `GET /references/examples.md`, `GET /v1/soc/surface` and `GET /v1/health` work but are not listed there). They call from the internet, so put the server behind your own HTTPS proxy and start it with `--token-env BOX_TOKEN --public-url https://box.example.com`. Without a token it accepts only this machine. `GET /` returns `SKILL.md`, so the server's own address works as the link to paste.
+Amazon Quick, ChatGPT Actions, Copilot and similar tools import `/openapi.json` (OpenAPI 3.1, 30 operations, which is as many as some importers accept; `GET /SKILL.md`, `GET /references/connectors.md`, `GET /references/examples.md`, `GET /v1/soc/surface`, `POST /v1/soc/sweep` and `GET /v1/health` work but are not listed there). They call from the internet, so put the server behind your own HTTPS proxy and start it with `--token-env BOX_TOKEN --public-url https://box.example.com`. Without a token it accepts only this machine. `GET /` returns `SKILL.md`, so the server's own address works as the link to paste.
 
 **Gate.** One decision in, one ruling out, with no model and no SIEM access. It exits 0 only when the close stands:
 
@@ -458,7 +472,7 @@ prompts/delayed-audit.md           layer 4 delayed deep re-audit prompt (audit c
 config/policy.yaml                 optional org guardrails (copy to policy.local.yaml)
 config/models.json                 model profiles (secrets by env var or file path only)
 harness/                           runner, staged engine, watch loop, audit, adapter base + JSONL replay, integrity, gates, skeptic, policy, models, scorer, CLI,
-                                   world model, asset graph, ARTEX import, SOC missions, detection and SIEM engineering, purple-team loop and self-healing, box session with its MCP and HTTP servers
+                                   world model, asset graph, surface sweep, ARTEX import, SOC missions, detection and SIEM engineering, purple-team loop and self-healing, box session with its MCP and HTTP servers
 adapters/template_siem.py          LogScale / Splunk / Sentinel / Elastic starting points (--adapter splunk, ...)
 benchmarks/                        5-module generator, soclab importer, and BENCHMARK_REPORT.md
 examples/sample_historical/        6-alert, 3-module sample with its contract and an example policy
