@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 
 from . import __version__, assets
-from .box_session import ALERT, ENGINEER_RULES, OPERATIONS, OWN_TOOLS, PROPOSAL, UNTRUSTED, BoxError, gate_payload
+from .box_session import ALERT, ENGINEER_RULES, OPERATIONS, OWN_TOOLS, PROPOSAL, PURPLE_ASSESS, UNTRUSTED, BoxError, gate_payload
 
 MAX_BODY_BYTES = 32 * 1024 * 1024
 SOCKET_TIMEOUT = 60
@@ -89,12 +89,14 @@ ROUTES = (
     Route("POST", "/v1/cases/{alert_id}/verdict", "submitVerdict", OPERATIONS["submit_verdict"].summary, operation("submit_verdict"), schema_of("submit_verdict", "alert_id")),
     Route("POST", "/v1/gate", "gateOnce", "Test one decision against the close gates in a single call. Nothing is stored. Obey the returned action.", stateless_gate, GATE_BODY),
     Route("POST", "/v1/soc/rules/engineer", "engineerRules", ENGINEER_RULES.summary, lambda server, body, path: ENGINEER_RULES.call(server.box, body), ENGINEER_RULES.schema),
+    Route("POST", "/v1/soc/purple/assess", "assessPurpleFinding", PURPLE_ASSESS.summary, lambda server, body, path: PURPLE_ASSESS.call(server.box, body), PURPLE_ASSESS.schema),
+    Route("GET", "/v1/soc/surface", "getSurface", "Read the asset and reachability graph: exposed entry points, attack paths and blind spots.", lambda server, body, path: server.box.map_surface(), in_openapi=False),
     Route("POST", "/v1/triage", "triageAlert", OPERATIONS["auto_triage"].summary, operation("auto_triage"), schema_of("auto_triage")),
     *(Route(method, path, route_name, OPERATIONS[name].summary, operation(name), None if method == "GET" else schema_of(name)) for method, path, route_name, name in (
         ("POST", "/v1/soc/discover", "socDiscover", "soc_discover"), ("POST", "/v1/soc/permissions/audit", "auditPermissions", "audit_permissions"),
         ("GET", "/v1/soc/world", "getWorldModel", "get_world_model"), ("PUT", "/v1/soc/world", "updateWorldModel", "update_world_model"),
         ("POST", "/v1/soc/correlate", "correlateIncidents", "correlate_incidents"), ("POST", "/v1/soc/hunts/plan", "planHunts", "plan_hunts"),
-        ("POST", "/v1/soc/hunts", "recordHunt", "record_hunt"), ("POST", "/v1/soc/purple/assess", "assessPurpleFinding", "assess_purple_finding"),
+        ("POST", "/v1/soc/hunts", "recordHunt", "record_hunt"),
         ("GET", "/v1/soc/purple/summary", "getPurpleSummary", "purple_summary"), ("POST", "/v1/soc/detections", "draftDetection", "draft_detection"),
         ("POST", "/v1/soc/response-plans", "draftResponsePlan", "draft_response_plan"),
         ("POST", "/v1/soc/heal/backtest", "backtestDetection", "backtest_detection"), ("POST", "/v1/soc/heal/plan", "planHeal", "plan_heal"),

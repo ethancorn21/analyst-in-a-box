@@ -66,7 +66,7 @@ The agent must be able to open the link. If it has no web access, paste the text
 | 2 | **Threat hunting** | seventeen hunts, eleven for enterprise logs in your own field names and six for a plain Linux host; a hunt whose logs are missing is reported as a blind spot |
 | 3 | **Detection engineering** | every rule graded A to F, a five-point check before a rule ships, noisy rules made quiet without losing a known attack, and Sigma and native drafts for what is missing |
 | 4 | **SIEM engineering and exposure sweeps** | silent sources, broken parsers with the fields to extract, renamed fields and the rules they broke, late or misdated events, accounts that do not join up, volume spikes; then old keys, over-powered apps, weak MFA and the agent's own permissions |
-| 5 | **Purple-team loop** | every finding from a pentest you already ran (Horizon3.ai NodeZero, Pentera, Atomic Red Team, a manual report) scored: caught, not detected, missed by triage, or not logged. No attack code, so it suits restricted work AI models |
+| 5 | **Purple-team loop** | every finding from a pentest you already ran (Horizon3.ai NodeZero, Pentera, ARTEX, Atomic Red Team, a manual report) scored: caught, not detected, missed by triage, or not logged. No attack code, so it suits restricted work AI models |
 | 6 | **Containment planning** | exact steps with blast radius, rollback and checks. A person approves and runs them |
 | 7 | **Verified self-healing** | closes gaps in its own defenses (rules, logging, its own permissions) and can stop a confirmed threat with one reversible step. Each fix comes with proof, before and after, and a rollback receipt |
 
@@ -123,12 +123,25 @@ python3 -m harness soc discover
 python3 -m harness soc correlate --alerts alerts.jsonl
 python3 -m harness soc hunts --contract config/adapter_contract.md
 python3 -m harness soc purple --findings findings.json --alerts alerts.jsonl --decisions decisions.jsonl
+python3 -m harness soc surface --events events.jsonl --assets assets.json --crown-jewels db-pay-01.corp.example
+python3 -m harness soc purple --artex-export artex.json --adapter splunk --opt-in-purple
 python3 -m harness soc heal --backtest backtest.json --plan plan.json
 python3 -m harness soc engineer --rules rules.json --alerts alerts.jsonl --events events.jsonl --sources sources.json --siem-health
 python3 -m harness soc engineer --tune-rule rule.json --fp-rows noise.jsonl --tp-rows attacks.jsonl --benign-rows ordinary.jsonl
 ```
 
-`discover`, `purple`, `heal` and `engineer` keep their documents in `.soc-box/`, which git ignores. Add `--tools tools.json` (an MCP `tools/list` result) so `discover` can audit the tools your agent holds. On a Linux host with no SIEM, run `soc discover --signals journalctl /var/log/auth.log --os-groups $(id -nG)`, naming only the logs you can read.
+**The asset graph** (`asset-graph.md`) shows how an attacker could get from something exposed to something that matters, least visible path first:
+
+```mermaid
+flowchart LR
+    E["Exposed: app.corp.example"] -->|"logged"| W["web-01"]
+    W -.->|"nobody would see this"| S["svc-pay"]
+    S --> J["Crown jewel: db-pay-01"]
+```
+
+It knows only the assets, edges and log rows you gave it, so "no path found" does not mean that none exists. A name counts as watched once it appears in a SIEM row, which shows that some log names it, not that every step there is logged. **The ARTEX loop is off by default.** It imports results of a finished, authorized test after you opt in, and never starts a scan or a retest.
+
+`discover`, `surface`, `purple`, `heal` and `engineer` keep their documents in `.soc-box/`, which git ignores. Add `--tools tools.json` (an MCP `tools/list` result) so `discover` can audit the tools your agent holds. On a Linux host with no SIEM, run `soc discover --signals journalctl /var/log/auth.log --os-groups $(id -nG)`, naming only the logs you can read.
 
 ## How one alert is decided
 
@@ -186,6 +199,9 @@ If your client ignores `cwd`, set `"env": {"PYTHONPATH": "/path/to/analyst-in-a-
 | `get_world_model`, `update_world_model` | read or correct what is known about the environment, with its Markdown documents |
 | `correlate_incidents`, `plan_hunts`, `record_hunt` | group alerts into incidents; plan hunts and record what they found |
 | `assess_purple_finding`, `purple_summary` | score pentest findings and list the open gaps |
+| `map_surface` | map exposed entry points, the hops an attacker could take to a crown jewel, and the hops nobody would see |
+| `discover_log_products` | find products that show up in the logs but are not connected, and what to ask the operator for |
+| `import_artex_purple` | opt-in: check a finished ARTEX pentest against the logs and draft the heals |
 | `draft_detection`, `draft_response_plan` | record a read-only rule draft; draft containment that a person must approve |
 | `backtest_detection`, `plan_heal`, `verify_heal`, `heal_summary` | test a rule on attack and benign rows; pass a fix through the safety gates; record the retest or rollback; read the healing report |
 | `audit_rules`, `validate_rule`, `suggest_rule_tuning` | grade the whole rule catalog; put one rule through five checks; quiet a noisy rule without losing a known attack |
@@ -199,9 +215,9 @@ python3 -m harness serve
 curl -s http://127.0.0.1:8787/openapi.json
 ```
 
-Prompts (`soc-onboard`, `proactive-hunt`, `purple-team-loop`, `self-heal-loop`, `green-beret-standup`, `triage-alert`, `bootstrap-siem`) and resources (`analyst://skill`, `analyst://connectors`, `analyst://examples`, `analyst://world-model`, `analyst://coverage-map`, `analyst://purple-team`, `analyst://healing-report`, `analyst://detection-health`, `analyst://siem-health`) come with the MCP server.
+Prompts (`soc-onboard`, `proactive-hunt`, `purple-team-loop`, `purple-artex-loop`, `self-heal-loop`, `green-beret-standup`, `triage-alert`, `bootstrap-siem`) and resources (`analyst://skill`, `analyst://connectors`, `analyst://examples`, `analyst://world-model`, `analyst://coverage-map`, `analyst://purple-team`, `analyst://asset-graph`, `analyst://healing-report`, `analyst://detection-health`, `analyst://siem-health`) come with the MCP server.
 
-Amazon Quick, ChatGPT Actions, Copilot and similar tools import `/openapi.json` (OpenAPI 3.1, 30 operations, which is as many as some importers accept; `GET /SKILL.md`, `GET /references/connectors.md`, `GET /references/examples.md` and `GET /v1/health` work but are not listed there). They call from the internet, so put the server behind your own HTTPS proxy and start it with `--token-env BOX_TOKEN --public-url https://box.example.com`. Without a token it accepts only this machine. `GET /` returns `SKILL.md`, so the server's own address works as the link to paste.
+Amazon Quick, ChatGPT Actions, Copilot and similar tools import `/openapi.json` (OpenAPI 3.1, 30 operations, which is as many as some importers accept; `GET /SKILL.md`, `GET /references/connectors.md`, `GET /references/examples.md`, `GET /v1/soc/surface` and `GET /v1/health` work but are not listed there). They call from the internet, so put the server behind your own HTTPS proxy and start it with `--token-env BOX_TOKEN --public-url https://box.example.com`. Without a token it accepts only this machine. `GET /` returns `SKILL.md`, so the server's own address works as the link to paste.
 
 **Gate.** One decision in, one ruling out, with no model and no SIEM access. It exits 0 only when the close stands:
 
@@ -427,7 +443,7 @@ Breakdowns by `module`, `source`, `rule_id`, `severity` and truth `variant`. Thr
 
 ```text
 SKILL.md                           the whole SOC operator in one page under 20 KB, for any AI agent
-docs/references/connectors.md      scopes for 16 platforms, read-only API recipes, Linux host commands
+docs/references/connectors.md      scopes for 17 platforms, read-only API recipes, Linux host commands
 docs/references/examples.md        runnable gate case, contract, Decision JSON, brief, heal receipt, hunt guide
 pyproject.toml                     package, the analyst-in-a-box and soc-box commands, and the files that ship with them
 AGENTS.md                          runbook for a work agent
@@ -442,7 +458,7 @@ prompts/delayed-audit.md           layer 4 delayed deep re-audit prompt (audit c
 config/policy.yaml                 optional org guardrails (copy to policy.local.yaml)
 config/models.json                 model profiles (secrets by env var or file path only)
 harness/                           runner, staged engine, watch loop, audit, adapter base + JSONL replay, integrity, gates, skeptic, policy, models, scorer, CLI,
-                                   world model, SOC missions, detection and SIEM engineering, purple-team loop and self-healing, box session with its MCP and HTTP servers
+                                   world model, asset graph, ARTEX import, SOC missions, detection and SIEM engineering, purple-team loop and self-healing, box session with its MCP and HTTP servers
 adapters/template_siem.py          LogScale / Splunk / Sentinel / Elastic starting points (--adapter splunk, ...)
 benchmarks/                        5-module generator, soclab importer, and BENCHMARK_REPORT.md
 examples/sample_historical/        6-alert, 3-module sample with its contract and an example policy

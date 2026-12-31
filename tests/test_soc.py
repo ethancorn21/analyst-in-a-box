@@ -54,7 +54,7 @@ def run_cli(*argv):
 class CatalogTests(unittest.TestCase):
     def test_every_platform_is_complete(self):
         self.assertEqual(set(CONNECTOR_CATALOG), {"crowdstrike", "sentinelone", "splunk", "sentinel", "elastic", "logscale", "okta", "entra", "aws_cloudtrail", "google_secops",
-                                                  "datadog", "jira_servicenow", "horizon3", "pentera", "atomic_red_team", "linux_host"})
+                                                  "datadog", "jira_servicenow", "horizon3", "pentera", "artex", "atomic_red_team", "linux_host"})
         for identity, entry in CONNECTOR_CATALOG.items():
             with self.subTest(identity):
                 self.assertEqual(set(entry), {"id", "name", "category", "detect_keywords", "connection_options", "recommended_readonly_scopes", "dangerous_write_scopes",
@@ -661,7 +661,8 @@ class ServerTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertFalse(result["isError"], result)
                 self.assertTrue(holds(result["structuredContent"]), result)
-        self.assertEqual({name for name, *_ in SOC_CALLS}, set(TOOLS[10:]) - {"backtest_detection", "plan_heal", "verify_heal", "heal_summary", "audit_rules", "validate_rule", "suggest_rule_tuning", "audit_siem_health"})
+        self.assertEqual({name for name, *_ in SOC_CALLS}, set(TOOLS[10:]) - {"backtest_detection", "plan_heal", "verify_heal", "heal_summary", "audit_rules", "validate_rule", "suggest_rule_tuning", "audit_siem_health",
+                                                                             "map_surface", "discover_log_products", "import_artex_purple"})
 
     def test_every_operation_over_http(self):
         with serving(raw_box()) as server:

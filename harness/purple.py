@@ -252,6 +252,14 @@ def gather_evidence(adapter, finding):
     return records
 
 
+def update_blind_spots(world, assessment):
+    spot = [f"{assessment['title']} ({assessment['source']} {assessment['finding_id']}): nothing was logged"]
+    if assessment["status"] == UNLOGGED:
+        world.add_blind_spots(spot)
+    elif assessment["status"] != NOT_ASSESSED:
+        world.clear_blind_spots(spot)
+
+
 def share(values):
     known = [value for value in values if value is not None]
     return round(sum(known) / len(known), 3) if known else None

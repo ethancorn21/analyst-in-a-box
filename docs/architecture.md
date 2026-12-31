@@ -170,6 +170,11 @@ flowchart TD
     EV["Searches, alerts, decisions"] --> PU
     PU --> ST["Status, next task and purple-team.md"]
     PU -->|"nothing was logged"| WO
+    AS["Assets, edges, raw events"] --> SU["surface.py: asset graph, attack paths"]
+    SU --> AG["asset-graph.md"]
+    AX["ARTEX results, after an opt-in"] --> AB["artex_bridge.py"]
+    AB --> SU
+    AB --> PU
     LG["Rule catalog, raw events, log sources"] --> EN["engineer.py: grades, checks, tunes"]
     CT --> EN
     EN --> HE["heal.py: backtest and gates"]
@@ -301,10 +306,11 @@ The rest of this page is for people changing the code. The diagrams are generate
 
 | Module | Imports |
 |---|---|
-| `__main__` | `adapter`, `assets`, `audit`, `box_session`, `clock`, `doctor`, `gates`, `heal`, `http_server`, `integrity`, `mcp_server`, `models`, `mutate`, `policy`, `probe`, `purple`, `query`, `runner`, `scorer`, `skeptic`, `staged`, `verify`, `watch` |
+| `__main__` | `adapter`, `artex_bridge`, `assets`, `audit`, `box_session`, `clock`, `doctor`, `gates`, `heal`, `http_server`, `integrity`, `mcp_server`, `models`, `mutate`, `policy`, `probe`, `purple`, `query`, `runner`, `scorer`, `skeptic`, `staged`, `surface`, `verify`, `watch` |
 | `adapter` | `clock`, `query` |
+| `artex_bridge` | `dossier`, `gates`, `purple`, `soc`, `surface`, `world` |
 | `audit` | `adapter`, `clock`, `frame`, `models`, `runner` |
-| `box_session` | `adapter`, `assets`, `audit`, `clock`, `dossier`, `engineer`, `gates`, `heal`, `policy`, `probe`, `purple`, `query`, `runner`, `schema`, `soc`, `staged`, `verify`, `watch`, `world` |
+| `box_session` | `adapter`, `artex_bridge`, `assets`, `audit`, `clock`, `dossier`, `engineer`, `gates`, `heal`, `policy`, `probe`, `purple`, `query`, `runner`, `schema`, `soc`, `staged`, `surface`, `verify`, `watch`, `world` |
 | `doctor` | `assets`, `box_session`, `gates`, `http_server`, `mcp_server`, `policy` |
 | `dossier` | `frame`, `runner`, `schema` |
 | `engineer` | `adapter`, `clock`, `dossier`, `gates`, `heal`, `probe`, `query`, `schema`, `soc`, `world` |
@@ -322,6 +328,7 @@ The rest of this page is for people changing the code. The diagrams are generate
 | `skeptic` | `frame`, `models` |
 | `soc` | `adapter`, `clock`, `dossier`, `gates`, `runner`, `schema`, `world` |
 | `staged` | `clock`, `dossier`, `models`, `runner`, `verify` |
+| `surface` | `clock`, `dossier`, `gates`, `query`, `schema`, `watch`, `world` |
 | `verify` | `gates`, `integrity`, `models`, `policy` |
 | `watch` | `adapter`, `audit`, `clock`, `models`, `runner`, `scorer` |
 | `world` | `clock`, `dossier`, `schema`, `watch` |
@@ -373,6 +380,8 @@ Run as `python3 -m harness <command>` from a clone, or as `analyst-in-a-box <com
 | `serve` | `cmd_serve`, `run_box` | serve the box over HTTP with an OpenAPI description |
 | `doctor` | `cmd_doctor` | check this installation without network or writes; exit 0 only when every check passes, 1 otherwise |
 | `soc discover`, `soc correlate`, `soc hunts`, `soc purple` | `cmd_soc_discover`, `cmd_soc_correlate`, `cmd_soc_hunts`, `cmd_soc_purple` | the SOC missions from a shell, with no model |
+| `soc surface` | `cmd_soc_surface` | build and print the asset graph, and name products in the logs that are not connected |
+| `soc purple --artex-export`, `--artex-url` | `cmd_soc_artex` | the opt-in ARTEX loop; exit 2 without `--opt-in-purple` |
 | `soc heal` | `cmd_soc_heal` | backtest, plan and verify a heal from JSON files, or print the healing report; exit 0 only when nothing is refused or waiting for a person |
 | `soc engineer` | `cmd_soc_engineer` | grade a rule catalog and the log pipeline, validate or tune one rule; exit 1 when a rule fails or has no safe tuning, 2 for bad input |
 | `validate` | `cmd_validate` | check an export for leaked answers and coverage |
@@ -573,7 +582,7 @@ Time isolates mutants; renaming is a second layer. Shared accounts (`root`), pla
 | `http_server.py` | `BoxServer`, `Handler` | loopback by default, bearer token, Host check, body limits |
 | `http_server.py` | `ROUTES`, `openapi` | the routes, and the OpenAPI 3.1 document built from them |
 
-#### SOC missions: `world.py`, `soc.py`, `purple.py`, `heal.py`, `engineer.py`
+#### SOC missions: `world.py`, `surface.py`, `artex_bridge.py`, `soc.py`, `purple.py`, `heal.py`, `engineer.py`
 
 | File | Function or class | Purpose |
 |---|---|---|
@@ -582,6 +591,10 @@ Time isolates mutants; renaming is a second layer. Shared accounts (`root`), pla
 | `world.py` | `audit_permissions`, `classify_tool`, `write_word_in_name`, `write_word_in_scope` | which tools and scopes can change something |
 | `world.py` | `is_open_shell`, `os_excess`, `ROOT_GROUPS` | general shells, operating system groups that lead to root, and passwordless sudo |
 | `world.py` | `WorldModel` | what is known, saved as JSON and Markdown; `discover`, `update`, `unlock_menu`, `onboarding_questions`, `render_markdown` |
+| `surface.py` | `discover_products_in_logs`, `spot_products` | products named by raw log fields, processes, domains and app names, split into connected and not connected |
+| `surface.py` | `SurfaceGraph` | assets and edges merged under one id per name, saved as `asset-graph.json` and `asset-graph.md`; `ingest_assets`, `ingest_events`, `analyze`, `record_finding` |
+| `artex_bridge.py` | `normalize_artex_assets`, `normalize_artex_findings`, `ArtexClient` | read ARTEX's public HTTP answers into the graph and into purple-team findings. Written from the API paths alone, with no ARTEX code |
+| `artex_bridge.py` | `run_opt_in_purple_loop`, `recommended_heal` | score every finding, mark it on the graph and draft the heal; refuses without `opt_in=True` |
 | `soc.py` | `correlate_incidents`, `Ignored` | connected alerts, minus values that everyone shares |
 | `soc.py` | `HUNT_PLAYBOOKS`, `plan_hunts`, `record_hunt` | hunts in the contract's field names, and six Linux host hunts that need no SIEM; a hit becomes an alert, and a clean result needs a control search |
 | `soc.py` | `draft_detection` | refuse writes, build the rule record and its YAML |

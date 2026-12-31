@@ -161,6 +161,15 @@ CONNECTOR_CATALOG = {entry["id"]: entry for entry in (
         ["Results can include cracked passwords and attack paths: remove secrets before you share them with an AI.", "Check the read-only role in your version's documentation."],
         ["Export the findings, or ask the platform owner for a role that cannot start a test."]),
     connector(
+        "artex", "ARTEX Autonomous Pentest", "pentest_bas", ["artex"],
+        "Use an MCP server only if your ARTEX deployment offers one that can only read. The box reads the HTTP API itself, or a JSON export.",
+        "GET /api/assets and GET /api/exploration/findings with a bearer token. Set ARTEX_URL and ARTEX_TOKEN.",
+        ["GET /api/assets", "GET /api/exploration/findings"], ["POST /api/tasks", "POST /api/exploration/findings/{id}/retests", "DELETE /api/assets"],
+        ["purple_team", "exposure_sweeps", "detection_engineering"],
+        ["ARTEX runs live offensive tasks; keep the SOC token read-only by default and only enable opt-in retests on an authorized scope.",
+         "Its assets and findings are a map of how to break in: keep them out of shared chat and tickets."],
+        ["Give the agent a token that can only send the two GET requests. If your version cannot limit a token, enforce that in a proxy, or share a JSON export instead."]),
+    connector(
         "atomic_red_team", "Atomic Red Team / BAS", "pentest_bas",
         ["atomicredteam", "invokeatomic", "invokeatomicredteam", "preludeoperator", "preludedetect", "attackiq", "safebreach"],
         "No connection is needed. Do not give the agent a tool that runs tests.",
@@ -219,6 +228,7 @@ JOINERS = {"and", "or", "then"}
 SAYS_WRITE = re.compile(rf"(?i)(?:^|[.;:!?]\s+|\b(?:can|will|may)\s+(?:also\s+)?)({'|'.join(sorted(WRITE_VERBS - {'set', 'add', 'close', 'contain', 'block', 'stop'}))})(?:e?s)?\b")
 BLAST_RADIUS = ("The agent reads text that attackers can write (alerts, logs, tickets, mail). If such text ever steers it, everything this permission allows is what the "
                 "attacker gains.")
+LOG_EVIDENCE, LOG_LABELS = "log", 5
 CONNECTED_BY = ("tool", "adapter", "operator")
 LISTS = ("org_domains", "approved_partners", "corporate_egress", "known_automation", "crown_jewels", "blind_spots")
 STACKS = {"connected_stack": "operator", "detected_stack": "reported"}
@@ -556,6 +566,17 @@ class WorldModel:
                 seen[source] = found[identity]
         self.stack = {identity: seen for identity, seen in self.stack.items() if seen}
 
+    def record_log_products(self, found, start_over=False):
+        for identity in CONNECTOR_CATALOG:
+            seen = self.stack.get(identity, {})
+            kept = [] if start_over else seen.get(LOG_EVIDENCE, [])
+            labels = list(dict.fromkeys(kept + [one_line(label, TEXT_CHARS) for label in found.get(identity, ())]))[:LOG_LABELS]
+            if labels:
+                self.stack.setdefault(identity, {})[LOG_EVIDENCE] = labels
+            else:
+                seen.pop(LOG_EVIDENCE, None)
+        self.stack = {identity: seen for identity, seen in self.stack.items() if seen}
+
     def add_blind_spots(self, spots):
         merged = list(dict.fromkeys(self.blind_spots + clean_list("blind_spots", spots)))
         if merged != self.blind_spots:
@@ -571,7 +592,7 @@ class WorldModel:
     def replace_os_findings(self, kind, found):
         self.scan["over"] = [item for item in self.scan["over"] if item["kind"] != kind] + found
 
-    def discover(self, tools=None, env_keys=None, signals=None, scopes=None, adapter=None, os_groups=None, sudo_nopasswd=None):
+    def discover(self, tools=None, env_keys=None, signals=None, scopes=None, adapter=None, os_groups=None, sudo_nopasswd=None, log_products=None):
         attached, privileges = [tool_record(tool) for tool in tools or []], os_excess(os_groups)
         seen = {"tool": [(tool["name"], tool["name"]) for tool in attached] if tools is not None else None,
                 "tool_description": [(tool["description"], tool["name"]) for tool in attached] if tools is not None else None,
@@ -582,6 +603,8 @@ class WorldModel:
             if texts is not None:
                 found = evidence_from((source, text, shown) for text, shown in texts)
                 self.replace_evidence(source, {identity: by_source[source] for identity, by_source in found.items()})
+        if log_products is not None:
+            self.record_log_products(log_products, True)
         if tools is not None or scopes is not None:
             audit = audit_permissions(tools, scopes)
             kept = [item for item in self.scan["over"] if item["kind"] in (OS_GROUP, OS_PRIVILEGE)]

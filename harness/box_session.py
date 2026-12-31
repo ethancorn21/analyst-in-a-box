@@ -7,7 +7,7 @@ import threading
 from collections import OrderedDict
 from datetime import datetime, timezone
 
-from . import __version__, assets, engineer, heal, probe, purple, soc, watch
+from . import __version__, artex_bridge, assets, engineer, heal, probe, purple, soc, surface, watch
 from .adapter import AdapterError, SIEMAdapter
 from .audit import sampled
 from .clock import iso, parse_duration, parse_time
@@ -172,6 +172,7 @@ class AnalystBox:
         self.contract, self.verifier, self.bench = "", None, None
         self.apply_contract(contract or "")
         self.world, self.soc_records = WorldModel(state_dir), {name: OrderedDict() for name in SOC_KEYS}
+        self.surface = surface.SurfaceGraph(state_dir, self.world.crown_jewels)
         self.ledger, self.engineering = heal.HealLedger(state_dir), {}
         self.state = watch.State(state_dir) if state_dir else None
         if self.state:
@@ -460,9 +461,52 @@ class AnalystBox:
                 self.attempt(name, lambda: self.state.append(name, record))
         return record
 
-    def soc_discover(self, tools=None, env_keys=None, signals=None, scopes=None, os_groups=None, sudo_nopasswd=None):
+    def soc_discover(self, tools=None, env_keys=None, signals=None, scopes=None, os_groups=None, sudo_nopasswd=None, sample_events=None, assets=None, edges=None):
         with input_errors(), self.lock:
-            return self.world.discover(others_tools(tools), env_keys, signals, scopes, type(self.adapter).__name__ if self.adapter else None, os_groups, sudo_nopasswd)
+            spotted = surface.spot_products(sample_events) if sample_events is not None else None
+            mapped = any(given is not None for given in (sample_events, assets, edges))
+            with self.surface.transaction() if mapped else contextlib.nullcontext():
+                if mapped:
+                    self.surface.ingest_assets(assets, edges).ingest_events(sample_events or [], self.contract)
+                found = self.world.discover(others_tools(tools), env_keys, signals, scopes, type(self.adapter).__name__ if self.adapter else None, os_groups, sudo_nopasswd,
+                                            surface.evidence_labels(spotted) if spotted is not None else None)
+            if spotted is not None:
+                found["log_products"] = surface.product_report(spotted, len(sample_events), self.world.connected_stack)
+            return {**found, "surface": self.surface.analyze()} if mapped else found
+
+    def discover_log_products(self, events):
+        with input_errors(), self.lock:
+            spotted = surface.spot_products(events)
+            self.world.record_log_products(surface.evidence_labels(spotted))
+            self.world.save()
+            return {**surface.product_report(spotted, len(events), self.world.connected_stack), "permission_audit": self.world.permission_audit, "onboarding_questions": self.world.onboarding_questions()}
+
+    def map_surface(self, assets=None, edges=None, events=None, crown_jewels=None):
+        with input_errors(), self.lock:
+            if any(given is not None for given in (assets, edges, events, crown_jewels)):
+                with self.surface.transaction():
+                    self.surface.ingest_assets(assets, edges, crown_jewels).ingest_events(events or [], self.contract)
+            return {**self.surface.analyze(), "markdown": self.surface.render_markdown(), "saved_in": self.surface.state_dir or "memory only: copy the document before the server stops", "notice": UNTRUSTED}
+
+    def import_artex_purple(self, findings=None, assets=None, artex_url=None, token_env=artex_bridge.TOKEN_ENV, task_id=None, evidence_by_finding=None, alerts=None, decisions=None, opt_in=False):
+        with input_errors():
+            artex_bridge.require_opt_in(opt_in)
+            if artex_url is not None:
+                client = artex_bridge.ArtexClient(artex_url, token_env)
+                findings = client.fetch_findings(task_id) if findings is None else findings
+                assets = client.fetch_assets() if assets is None else assets
+            if findings is None:
+                raise BoxError("pass findings (an ARTEX export) or artex_url")
+            evidence = artex_bridge.collect_evidence(artex_bridge.normalize_artex_findings(findings, assets), self.adapter, evidence_by_finding)
+            if alerts is None and self.alert_source:
+                alerts = self.sourced_alerts()
+            with self.lock:
+                known = dict(self.decided) if decisions is None else decisions
+                found = artex_bridge.run_opt_in_purple_loop(findings, assets, None, None, evidence, alerts, known, self.contract, self.world, self.surface, opt_in)
+                for assessment in found["assessments"]:
+                    self.keep(PURPLE, assessment)
+                self.write_purple()
+        return {**found, "notice": UNTRUSTED}
 
     def audit_permissions(self, tools=None, scopes=None, detected_stack=None, connected_stack=None, os_groups=None, sudo_nopasswd=False):
         with input_errors(), self.lock:
@@ -470,7 +514,7 @@ class AnalystBox:
                                self.world.connected_stack if connected_stack is None else connected_stack, os_groups, sudo_nopasswd)
 
     def documents(self):
-        return {**self.world.render_markdown(), purple.PURPLE_DOC: purple.render_purple(self.soc_records[PURPLE].values())}
+        return {**self.world.render_markdown(), purple.PURPLE_DOC: purple.render_purple(self.soc_records[PURPLE].values()), surface.SURFACE_DOC: self.surface.render_markdown()}
 
     def get_world_model(self):
         with self.lock:
@@ -483,6 +527,7 @@ class AnalystBox:
             if self.max_autonomy_tier is not None and requested is not None and not isinstance(requested, bool) and requested > self.max_autonomy_tier:
                 raise BoxError(f"autonomy_tier {requested} exceeds the operator-set --max-autonomy-tier ceiling ({self.max_autonomy_tier})")
             self.world.update(**changes)
+            self.surface.set_operator_crown_jewels(self.world.crown_jewels)
             raised = self.world.autonomy_tier > before
             return {**self.get_world_model(), "notice": "The autonomy tier was raised. Only the operator may decide that: confirm it with them now. "
                     "Tier 1 lets you apply gated heals to our own detections, logging and permissions without a person. Tier 2 adds reversible micro-containment." if raised else None}
@@ -513,14 +558,13 @@ class AnalystBox:
             with self.lock:
                 known = dict(self.decided) if decisions is None else decisions
                 assessment = self.keep(PURPLE, purple.assess_finding(finding, evidence_queries, alerts, known, self.contract))
-                spot = [f"{assessment['title']} ({assessment['source']} {assessment['finding_id']}): nothing was logged"]
-                if assessment["status"] == purple.UNLOGGED:
-                    self.world.add_blind_spots(spot)
-                elif assessment["status"] != purple.NOT_ASSESSED:
-                    self.world.clear_blind_spots(spot)
-                if self.state:
-                    self.attempt(purple.PURPLE_DOC, lambda: watch.replace_file(self.state.path(purple.PURPLE_DOC), self.documents()[purple.PURPLE_DOC]))
+                purple.update_blind_spots(self.world, assessment)
+                self.write_purple()
         return {**assessment, "notice": UNTRUSTED}
+
+    def write_purple(self):
+        if self.state:
+            self.attempt(purple.PURPLE_DOC, lambda: watch.replace_file(self.state.path(purple.PURPLE_DOC), purple.render_purple(self.soc_records[PURPLE].values())))
 
     def purple_summary(self):
         with self.lock:
@@ -780,6 +824,20 @@ AUDIT_FIELDS = {"rules": RULES, "alerts": ALERTS, "decisions": DECISIONS, "event
 ENGINEER_MODES = {"audit": "audit_rules", "validate": "validate_rule", "tune": "suggest_rule_tuning"}
 
 
+ASSET_FIELDS = {
+    "id": text("Your own id for it, used by parent_id and edges."), "kind": text(f"{', '.join(surface.NODE_KINDS)}."), "value": text("Its exact host name, address, URL or account."),
+    "parent_id": text("The asset that holds it."), "exposed": flag("True when it can be reached from the internet."), "crown_jewel": flag("True when losing it would hurt most."),
+    "monitored": flag("True only when its logs are confirmed in the SIEM."), "listen": text("Listening address, such as 0.0.0.0:443."), "metadata": open_object("Other facts. Never a secret.")}
+ASSETS = {"type": "array", "description": "Hosts, addresses, services, apps, accounts and other assets.", "items": {"type": "object", "properties": ASSET_FIELDS, "additionalProperties": True}}
+EDGES = {"type": "array", "description": "What can reach or use what.", "items": {"type": "object", "additionalProperties": True, "properties": {
+    "src": text("Asset id or value."), "dst": text("Asset id or value."), "kind": text(f"{', '.join(surface.EDGE_KINDS)}."), "monitored": flag("True only when this traffic is confirmed in the SIEM."),
+    "evidence": text("What shows it.")}}}
+ARTEX_FINDINGS = object_list("The findings list from ARTEX GET /api/exploration/findings.")
+ARTEX_ASSETS = object_list("The assets list from ARTEX GET /api/assets.")
+EVIDENCE_BY_FINDING = open_object("Searches per finding id: each value is a list of searches with query, rows and error. Default: the box searches when a SIEM is connected.")
+OPT_IN = flag("True only after the operator said yes to the ARTEX purple loop. It never starts a scan or a retest.")
+
+
 def configure_contract(box, contract=None, sample_rows=None, sample_query=None, dialect=""):
     if contract is not None:
         return box.set_contract(contract)
@@ -814,7 +872,7 @@ OPERATIONS = {operation.name: operation for operation in (
               "onboarding questions and the unlock menu. Pass variable names only, never values.",
               {"tools": TOOL_LIST, "env_keys": text_items("Environment variable names. Never send values."), "scopes": SCOPES,
                "signals": text_items("Software, log sources or documents seen here. On a Linux host, name journalctl, systemctl, ss, auditd or a /var/log file only if you just read it: that counts as read access."),
-               **OS_ACCESS}, (),
+               **OS_ACCESS, "sample_events": SAMPLE_EVENTS, "assets": ASSETS, "edges": EDGES}, (),
               lambda box, **given: box.soc_discover(**given), False),
     Operation("audit_permissions", "Check attached tools and scopes for rights that read-only triage and hunting do not need, and list what is detected but not connected. Nothing is stored.",
               {"tools": TOOL_LIST, "scopes": SCOPES, "detected_stack": text_items(PLATFORM_IDS), "connected_stack": text_items(PLATFORM_IDS), **OS_ACCESS}, (),
@@ -878,6 +936,15 @@ OPERATIONS = {operation.name: operation for operation in (
                "stale_hours": {"type": "number", "description": "Hours without an event before a source counts as silent. Default 24."},
                "max_lag_seconds": {"type": "number", "description": "Longest accepted delay between an event and its arrival. Default 900."}}, (),
               lambda box, **given: box.audit_siem_health(**given), False),
+    Operation("map_surface", "Map how an attacker could get from exposed entry points to crown jewels, and where nobody would see it. Adds assets, edges and raw events to the asset graph and returns the attack paths, least visible first.",
+              {"assets": ASSETS, "edges": EDGES, "events": SAMPLE_EVENTS, "crown_jewels": text_items("Exact names of the systems, data and accounts that matter most, as the operator stated them.")}, (),
+              lambda box, **given: box.map_surface(**given), False),
+    Operation("discover_log_products", "Find security and IT products that show up in raw log rows but are not connected, with the evidence, the least access each needs and the question to ask the operator.",
+              {"events": SAMPLE_EVENTS}, ("events",), lambda box, **given: box.discover_log_products(**given), False),
+    Operation("import_artex_purple", "Opt-in only: import ARTEX pentest assets and findings, check each finding against logs, alerts and triage, and draft the heals. Refuses unless opt_in is true. Never starts a scan or a retest.",
+              {"findings": ARTEX_FINDINGS, "assets": ARTEX_ASSETS, "artex_url": text("ARTEX address, to read both lists instead of passing them. When ARTEX_URL is set, it must be the same."),
+               "token_env": text("Name of the environment variable that holds the read-only ARTEX token. It must contain ARTEX. Default ARTEX_TOKEN. Never the token itself."), "task_id": text("Only findings of this ARTEX task."),
+               "evidence_by_finding": EVIDENCE_BY_FINDING, "alerts": ALERTS, "decisions": DECISIONS, "opt_in": OPT_IN}, (), lambda box, **given: box.import_artex_purple(**given), False),
     Operation("auto_triage", "Let the box's own model investigate and decide one alert end to end.", {"alert": ALERT, "alert_id": ALERT_ID}, (),
               lambda box, **given: box.auto_triage(**given), False),
 )}
@@ -885,6 +952,19 @@ OPERATIONS = {operation.name: operation for operation in (
 ENGINEER_RULES = Operation("engineer_rules", "Work on detection rules. mode audit grades a whole catalog (rules), validate puts one rule through five checks (rule), and tune quiets a noisy rule without losing a known attack (rule, fp_rows).",
                            {"mode": {"type": "string", "enum": list(ENGINEER_MODES), "description": "audit (default), validate or tune."}, **AUDIT_FIELDS, **VALIDATE_FIELDS, **TUNE_FIELDS}, (),
                            lambda box, **given: box.engineer_rules(**given), False)
+
+
+def assess_purple(box, artex_findings=None, artex_assets=None, opt_in_purple=False, evidence_by_finding=None, **single):
+    if artex_findings is None and artex_assets is None and not opt_in_purple and evidence_by_finding is None:
+        return OPERATIONS["assess_purple_finding"].call(box, single)
+    if single.keys() & {"finding", "evidence_queries"}:
+        raise BoxError("pass one finding, or artex_findings with opt_in_purple, not both")
+    return box.import_artex_purple(artex_findings, artex_assets, evidence_by_finding=evidence_by_finding, opt_in=opt_in_purple, **single)
+
+
+PURPLE_ASSESS = Operation("assess_purple", "Check one authorized pentest finding against logs, alerts and triage, or, after the operator opted in, a whole ARTEX export. Returns each status and the task that closes the gap.",
+                          {**OPERATIONS["assess_purple_finding"].schema["properties"], "artex_findings": ARTEX_FINDINGS, "artex_assets": ARTEX_ASSETS, "evidence_by_finding": EVIDENCE_BY_FINDING, "opt_in_purple": OPT_IN}, (),
+                          assess_purple, False)
 
 
 OWN_TOOLS = {name: operation.summary for name, operation in OPERATIONS.items()}

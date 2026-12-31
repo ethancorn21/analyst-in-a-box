@@ -29,7 +29,7 @@ CONNECTED = ("--adapter", EVENTS, "--contract", os.path.join(SAMPLE, "contract.m
 TOOLS = ["box_status", "get_skill", "configure_contract", "list_alerts", "start_case", "query_siem", "record_evidence", "get_dossier", "evaluate_gates", "submit_verdict",
          "soc_discover", "audit_permissions", "get_world_model", "update_world_model", "correlate_incidents", "plan_hunts", "record_hunt", "assess_purple_finding",
          "purple_summary", "draft_detection", "draft_response_plan", "backtest_detection", "plan_heal", "verify_heal", "heal_summary",
-         "audit_rules", "validate_rule", "suggest_rule_tuning", "audit_siem_health"]
+         "audit_rules", "validate_rule", "suggest_rule_tuning", "audit_siem_health", "map_surface", "discover_log_products", "import_artex_purple"]
 
 
 def read(path):
@@ -289,10 +289,10 @@ class McpProcessTests(unittest.TestCase):
                     rpc("prompts/get", {"name": "bootstrap-siem"}), rpc("resources/templates/list")]
         found = self.results(messages, "--contract", os.path.join(SAMPLE, "contract.md"))
         self.assertEqual([resource["uri"] for resource in found[0]["resources"]], ["analyst://skill", "analyst://connectors", "analyst://examples", "analyst://contract", "analyst://world-model", "analyst://coverage-map",
-                                                                                    "analyst://purple-team", "analyst://healing-report", "analyst://detection-health", "analyst://siem-health"])
+                                                                                    "analyst://purple-team", "analyst://asset-graph", "analyst://healing-report", "analyst://detection-health", "analyst://siem-health"])
         self.assertEqual(found[1]["contents"][0]["text"], read(os.path.join(ROOT, "SKILL.md")))
         self.assertEqual(found[2]["contents"][0]["text"], CONTRACT)
-        self.assertEqual([prompt["name"] for prompt in found[3]["prompts"]], ["triage-alert", "bootstrap-siem", "soc-onboard", "proactive-hunt", "purple-team-loop", "self-heal-loop",
+        self.assertEqual([prompt["name"] for prompt in found[3]["prompts"]], ["triage-alert", "bootstrap-siem", "soc-onboard", "proactive-hunt", "purple-team-loop", "purple-artex-loop", "self-heal-loop",
                                                                                    "green-beret-standup"])
         self.assertIn("IDP-2001", found[4]["messages"][0]["content"]["text"])
         self.assertEqual(found[6], {"resourceTemplates": []})
@@ -370,7 +370,7 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(spec["openapi"], "3.1.0")
         described = {(method.upper(), path) for path, methods in spec["paths"].items() for method in methods}
         self.assertEqual(described, {(route.method, route.path) for route in ROUTES if route.in_openapi})
-        self.assertEqual({route.path for route in ROUTES if not route.in_openapi}, {"/", "/openapi.json", "/SKILL.md", "/references/connectors.md", "/references/examples.md", "/v1/health"})
+        self.assertEqual({route.path for route in ROUTES if not route.in_openapi}, {"/", "/openapi.json", "/SKILL.md", "/references/connectors.md", "/references/examples.md", "/v1/health", "/v1/soc/surface"})
         needed = {("GET", "/v1/status"), ("POST", "/v1/soc/rules/engineer"), ("POST", "/v1/soc/siem/health"), ("GET", "/v1/contract"), ("PUT", "/v1/contract"),
                   ("POST", "/v1/contract/draft"), ("GET", "/v1/alerts"), ("POST", "/v1/cases"), ("POST", "/v1/cases/{alert_id}/query"),
                   ("POST", "/v1/cases/{alert_id}/evidence"), ("GET", "/v1/cases/{alert_id}/dossier"), ("POST", "/v1/cases/{alert_id}/gates"),

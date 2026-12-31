@@ -9,7 +9,7 @@ import sys
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
-from . import __version__, assets, audit, doctor, heal, mutate, probe, purple, scorer, watch
+from . import __version__, artex_bridge, assets, audit, doctor, heal, mutate, probe, purple, scorer, surface, watch
 from .adapter import AdapterError, load_adapter
 from .box_session import MIN_CONFIDENCE, OPERATIONS, AnalystBox, gate_payload
 from .clock import iso, parse_duration, parse_time
@@ -854,8 +854,73 @@ def cmd_soc_hunts(args):
     return print_result(args, found, lines)
 
 
+def read_document(path):
+    found = json_or_none(sys.stdin.read() if path == "-" else read_optional(path))
+    if found is None:
+        raise UsageError(f"{path}: expected JSON")
+    return found
+
+
+def surface_lines(found):
+    lines = [f"{found['nodes_total']} node(s), {found['edges_total']} edge(s), {found['exposed_count']} exposed, {found['unmonitored_nodes']} without confirmed telemetry",
+             f"{found['reachable_crown_jewels']} of {found['crown_jewel_count']} crown jewel(s) can be reached, over {found['attack_paths_total']} path(s)"]
+    for path in found["attack_paths"]:
+        lines += ["", f"{path['visibility_pct']:g}% visible, {path['hops']} hop(s): {' -> '.join(path['labels'])}", *(f"  blind: {hop['label']} ({hop['why']})" for hop in path["blind_hops"]), *(f"  fix: {fix}" for fix in path["recommended"])]
+    return lines + [f"note: {note}" for note in found["notes"]]
+
+
+def cmd_soc_surface(args):
+    if [args.events, args.assets, args.artex_assets].count("-") > 1:
+        raise UsageError("only one input can be read from stdin")
+    events = read_items(args.events, "events") if args.events else None
+    inventory = read_document(args.assets) if args.assets else None
+    inventory = inventory if isinstance(inventory, dict) and "assets" in inventory else {"assets": inventory}
+    imported = artex_bridge.normalize_artex_assets(read_document(args.artex_assets)) if args.artex_assets else None
+    crown_jewels = (inventory.get("crown_jewels") or []) + (args.crown_jewels or []) or None
+    changes = any(given is not None for given in (events, inventory["assets"], imported, crown_jewels))
+    with soc_box((args.state_dir or SOC_DIR) if changes else existing_state(args), box_contract(args.contract, args.state_dir)[1]) as box:
+        products = box.discover_log_products(events) if events is not None else None
+        if imported:
+            box.surface.ingest_assets(imported["nodes"], imported["edges"], source=artex_bridge.SOURCE)
+        found = box.map_surface(inventory["assets"], inventory.get("edges"), events, crown_jewels)
+        folder = box.world.state_dir
+    lines = surface_lines(found)
+    if products:
+        lines += ["", "Seen in the logs but not connected:"] + ([f"  - {question}" for question in products["access_questions"]] or ["  none"])
+    lines += ["", f"Written to {os.path.join(folder, surface.SURFACE_DOC)}"] if changes else []
+    left_out = imported["skipped"] if imported else []
+    lines += [f"note: {len(left_out)} ARTEX asset(s) were left out: {', '.join(sorted({item['type'] for item in left_out}))}"] if left_out else []
+    return print_result(args, {**found, "log_products": products, "artex_assets_skipped": left_out}, lines)
+
+
+def artex_lines(found):
+    lines = ["ARTEX purple loop (opted in):"] + [f"  {item['finding_id']} [{item['status']}] {item['title']}" for item in found["assessments"]]
+    lines += [f"  {item['finding_id']} [skipped] {item['reason']}" for item in found["skipped"]] + ["", "Recommended heals (drafts, nothing was changed):"]
+    lines += [f"  - {item['kind']}: {item['target']}. {item['rationale']}" for item in found["recommended_heals"]] or ["  none"]
+    return lines + ["", *surface_lines(found["surface"]), *(f"note: {note}" for note in found["notes"])]
+
+
+def cmd_soc_artex(args):
+    if args.findings:
+        raise UsageError("use --findings, or --artex-export and --artex-url, not both")
+    artex_bridge.require_opt_in(args.opt_in_purple)
+    export = read_document(args.artex_export) if args.artex_export else None
+    held = export if isinstance(export, dict) else {}
+    given = {"findings": export, "assets": held.get("assets"), "artex_url": args.artex_url, "token_env": args.artex_token_env, "evidence_by_finding": held.get("evidence_by_finding"),
+             "alerts": read_items(args.alerts, "alerts") if args.alerts else None, "decisions": read_items(args.decisions, "decisions") if args.decisions else None, "opt_in": args.opt_in_purple}
+    adapter = load_adapter(args.adapter, options_from(args.adapter_opt)) if args.adapter else None
+    with soc_box(args.state_dir or SOC_DIR, box_contract(args.contract, args.state_dir)[1], adapter) as box:
+        found = box.import_artex_purple(**given)
+        folder = box.world.state_dir
+    return print_result(args, found, artex_lines(found) + ["", f"Written to {os.path.join(folder, purple.PURPLE_DOC)} and {surface.SURFACE_DOC}"])
+
+
 def cmd_soc_purple(args):
     make_adapters_importable()
+    if args.artex_export or args.artex_url or args.opt_in_purple:
+        return cmd_soc_artex(args)
+    if not args.findings:
+        raise UsageError("pass --findings, or --artex-export or --artex-url with --opt-in-purple")
     findings = read_items(args.findings, "findings")
     alerts = read_items(args.alerts, "alerts") if args.alerts else None
     decisions = read_items(args.decisions, "decisions") if args.decisions else None
@@ -1301,7 +1366,7 @@ def build_parser():
     p.add_argument("--json", action="store_true", help="print the full report as JSON")
     p.set_defaults(func=cmd_doctor)
 
-    actions = sub.add_parser("soc", help="run the proactive SOC jobs: discover, correlate, hunts, purple, heal, engineer").add_subparsers(dest="soc_action", required=True)
+    actions = sub.add_parser("soc", help="run the proactive SOC jobs: discover, surface, correlate, hunts, purple, heal, engineer").add_subparsers(dest="soc_action", required=True)
 
     def soc_action(name, func, help_text, state_help):
         p = actions.add_parser(name, help=help_text)
@@ -1319,6 +1384,13 @@ def build_parser():
     p.add_argument("--sudo-nopasswd", action=argparse.BooleanOptionalAction, help="whether sudo runs commands for this user without a password")
     p.add_argument("--no-env", action="store_true", help="do not look at environment variable names (values are never read)")
 
+    p = soc_action("surface", cmd_soc_surface, "map exposed entry points, attack paths to crown jewels and the hops nobody would see", writes)
+    p.add_argument("--events", help="JSON or JSONL raw log events; also searched for products that are not connected")
+    p.add_argument("--assets", help='JSON list of assets, or {"assets": [...], "edges": [...], "crown_jewels": [...]}')
+    p.add_argument("--artex-assets", help="JSON answer of ARTEX GET /api/assets")
+    p.add_argument("--crown-jewels", nargs="*", help="exact names of the systems and accounts that matter most; those in the world model count too")
+    p.add_argument("--contract", help="default config/adapter_contract.md, then .soc-box/adapter-contract.md, when one exists")
+
     p = soc_action("correlate", cmd_soc_correlate, "group related alerts into incidents", reads)
     p.add_argument("--alerts", required=True, help="JSON or JSONL alerts, or - for stdin")
     p.add_argument("--window", default="4h", help="longest gap between two linked alerts (default 4h)")
@@ -1328,7 +1400,11 @@ def build_parser():
     p.add_argument("--focus", nargs="*", help="hunt ids or words from their titles")
 
     p = soc_action("purple", cmd_soc_purple, "check authorized pentest findings against logs, alerts and triage", writes)
-    p.add_argument("--findings", required=True, help="JSON or JSONL findings, or - for stdin; each may carry its own evidence_queries")
+    p.add_argument("--findings", help="JSON or JSONL findings, or - for stdin; each may carry its own evidence_queries")
+    p.add_argument("--artex-export", help="JSON export of ARTEX findings, optionally with assets and evidence_by_finding; needs --opt-in-purple")
+    p.add_argument("--artex-url", help="read findings and assets from this ARTEX server with GET requests; needs --opt-in-purple")
+    p.add_argument("--artex-token-env", default=artex_bridge.TOKEN_ENV, metavar="NAME", help="environment variable with the read-only ARTEX token; its name must contain ARTEX (default ARTEX_TOKEN)")
+    p.add_argument("--opt-in-purple", action="store_true", help="the operator agreed to run the ARTEX purple loop; it never starts a scan or a retest")
     p.add_argument("--alerts", help="JSON or JSONL alerts from the test window")
     p.add_argument("--decisions", help="Decision JSON lines from triage, such as decisions.jsonl")
     p.add_argument("--adapter", help=f"search the SIEM for each finding. {ADAPTER_HELP}")
