@@ -61,6 +61,7 @@ class LeanConfig:
     citation_gate: bool = False
     max_turns: int = 24
     max_tokens: int | None = None
+    doc_paths: tuple[str, ...] = ()
 
     @property
     def actions(self):
@@ -76,9 +77,12 @@ def read_text(path):
         return handle.read()
 
 
-def load_docs(contract_path, include_epistemic, docs_dir=DOCS_DIR):
-    names = (*BASE_DOCS, EPISTEMIC_DOC) if include_epistemic else BASE_DOCS
-    docs = {name: read_text(os.path.join(docs_dir, name)).strip() for name in names}
+def load_docs(contract_path, include_epistemic, docs_dir=DOCS_DIR, doc_paths=()):
+    if doc_paths:
+        docs = {os.path.basename(p): read_text(p).strip() for p in doc_paths}
+    else:
+        names = (*BASE_DOCS, EPISTEMIC_DOC) if include_epistemic else BASE_DOCS
+        docs = {name: read_text(os.path.join(docs_dir, name)).strip() for name in names}
     docs[CONTRACT_DOC] = re.sub(r"<!--.*?-->", "", read_text(contract_path), flags=re.S).strip()
     return docs
 
@@ -291,7 +295,7 @@ def run_metadata(adapter, client, docs, system, contract_path, config, workers, 
 
 
 def replay_lean(alerts, adapter, client, contract_path, out_dir, config, workers=4, meta_extra=None, progress=None):
-    docs = load_docs(contract_path, config.include_epistemic)
+    docs = load_docs(contract_path, config.include_epistemic, doc_paths=config.doc_paths)
     system = build_lean_system(docs, config)
     os.makedirs(out_dir, exist_ok=True)
     started = time.time()
@@ -359,6 +363,7 @@ def build_parser():
     parser.add_argument("--base-url")
     parser.add_argument("--max-tokens", type=positive)
     parser.add_argument("--include-epistemic", action="store_true", help=f"add {EPISTEMIC_DOC}")
+    parser.add_argument("--doc", action="append", default=[], help="explicit markdown doc path(s) to serve instead of lean_docs/ (repeatable)")
     parser.add_argument("--citation-gate", action="store_true", help="number every row and refuse a close that cites none, or one never shown")
     parser.add_argument("--max-turns", type=positive, default=24, help="replies per alert, file reads and verdict included (default 24)")
     parser.add_argument("--workers", type=positive, default=4)
@@ -374,7 +379,7 @@ def run(args):
     require_contract(args.contract)
     alerts, stripped = load_alerts(args.alerts)
     alerts = select_alerts(alerts, args.ids, args.limit)
-    config = LeanConfig(args.mode, args.include_epistemic, args.citation_gate, args.max_turns, args.max_tokens)
+    config = LeanConfig(args.mode, args.include_epistemic, args.citation_gate, args.max_turns, args.max_tokens, tuple(args.doc or ()))
     spec = resolve_spec(args.model, args.models, {"base_url": args.base_url, "max_tokens": args.max_tokens})
     client = make_client(lean_spec(spec, args.mode))
     adapter = load_adapter(args.adapter, options_from(args.adapter_opt))
